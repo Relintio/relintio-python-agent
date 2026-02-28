@@ -12,7 +12,7 @@ pip install auraprotector-agent
 
 ```py
 from fastapi import FastAPI
-from ultimateprotector_agent.asgi import UltimateProtectorMiddleware
+from auraprotector_agent.asgi import UltimateProtectorMiddleware
 
 app = FastAPI()
 
@@ -32,7 +32,7 @@ wrap the ASGI app using env vars:
 ```py
 import os
 from fastapi import FastAPI
-from ultimateprotector_agent import wrap_asgi_app
+from auraprotector_agent import wrap_asgi_app
 
 app = wrap_asgi_app(FastAPI())
 
@@ -46,6 +46,12 @@ app = wrap_asgi_app(FastAPI())
 The platform can generate a `sitecustomize.py` helper inside the **Python auto bundle**.
 If that file is on `PYTHONPATH`, Python auto-imports it on startup.
 Set `UP_ASGI_APP="module:app"` and it will best-effort wrap that object automatically (fail-open).
+
+## Notes
+
+- PyPI distribution name: `auraprotector-agent`
+- Import path: `auraprotector_agent` (recommended)
+- Legacy import path still supported: `ultimateprotector_agent`
 
 
 ## Options
