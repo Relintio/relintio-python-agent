@@ -135,8 +135,9 @@ class UltimateProtectorClient:
             }
 
             try:
+                headers = {"X-Agent-Version": self.agent_version}
                 async with httpx.AsyncClient(timeout=5.0) as client:
-                    r = await client.post(self.api_url + "/verify", json=payload)
+                    r = await client.post(self.api_url + "/verify", json=payload, headers=headers)
                     data = r.json()
             except Exception:
                 return  # fail-open
@@ -144,6 +145,14 @@ class UltimateProtectorClient:
             now = int(time.time())
 
             if isinstance(data, dict) and data.get("status") == "expired":
+                self.status = "expired"
+                self.rules = None
+                self.synced_at = now
+                self._save_to_disk()
+                return
+
+            # Outdated agent: fail-open, stop protecting.
+            if isinstance(data, dict) and data.get("status") == "outdated":
                 self.status = "expired"
                 self.rules = None
                 self.synced_at = now
@@ -178,14 +187,25 @@ class UltimateProtectorClient:
 
     def _decrypt_rules_payload(self, b64: str) -> Optional[Dict[str, Any]]:
         try:
-            raw = base64.b64decode(b64)
-            if len(raw) < 17:
-                return None
-            iv = raw[:16]
-            ciphertext = raw[16:]
-            key = hashlib.sha256(self.license_key.encode("utf-8")).digest()
+            import hmac as _hmac
 
-            cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+            raw = base64.b64decode(b64)
+            # Wire format: IV[16] + ciphertext[N] + HMAC-SHA256[32]
+            if len(raw) < 49:  # 16 IV + 1 min cipher + 32 HMAC
+                return None
+            mac = raw[-32:]
+            body = raw[:-32]
+            iv = body[:16]
+            ciphertext = body[16:]
+
+            enc_key = hashlib.sha256(self.license_key.encode("utf-8")).digest()
+            mac_key = hashlib.sha256((self.license_key + ":hmac").encode("utf-8")).digest()
+
+            expected_mac = _hmac.new(mac_key, body, digestmod=hashlib.sha256).digest()
+            if not _hmac.compare_digest(expected_mac, mac):
+                return None
+
+            cipher = Cipher(algorithms.AES(enc_key), modes.CBC(iv))
             decryptor = cipher.decryptor()
             padded = decryptor.update(ciphertext) + decryptor.finalize()
             plain = pkcs7_unpad(padded)

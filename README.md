@@ -63,3 +63,15 @@ Set `UP_ASGI_APP="module:app"` and it will best-effort wrap that object automati
 - `only_paths`: list[str] exact (`/checkout`) or prefix (`/product/*`)
 - `except_paths`: list[str]
 - `only_regex`: str (Python regex)
+
+## Changelog
+
+### 0.2.0
+
+- **HMAC payload verification** — Rules payloads are now authenticated with HMAC-SHA256 before decryption. Requires platform ≥ 2026-04.
+- **`X-Agent-Version` header** — Sent on every `/verify` request for dashboard version tracking.
+- **`outdated` status handling** — If the cloud responds with `outdated`, the agent fails open and stops protecting until updated.
+
+### 0.1.1
+
+- Initial stable release with AES-256-CBC encrypted rules sync.
