@@ -220,6 +220,21 @@ class UltimateProtectorMiddleware:
                 await self.client.log_allow("SEO Safety", None, ctx)
                 await self.app(scope, receive, send_wrapped)
                 return
+        else:
+            # SEO safety OFF: block UAs impersonating known crawlers that fail rDNS
+            _crawler_tokens = ["googlebot", "bingbot", "yandex", "baiduspider", "duckduckbot", "slurp", "applebot"]
+            _ua_lower = ua.lower()
+            _matched_bot = next((t for t in _crawler_tokens if t in _ua_lower), None)
+            if _matched_bot:
+                _verified = await self.client.is_safe_seo_crawler(ua=ua, ip=ip)
+                if not _verified:
+                    await self.client.log_block(f"Fake Crawler: {_matched_bot}", "fake_crawler", ctx)
+                    await _respond_block(send_wrapped, rules, ip, "Fake Crawler Detected")
+                    return
+                # Real crawler verified via rDNS — allow through
+                await self.client.log_allow("Verified Crawler", None, ctx)
+                await self.app(scope, receive, send_wrapped)
+                return
 
         # L1 global blocklist
         if self.client.is_globally_blocked_ip(rules, ip):
