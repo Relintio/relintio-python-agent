@@ -6,7 +6,7 @@ import os
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from .client import UltimateProtectorClient
+from .client import GeoLookupCache, UltimateProtectorClient
 from .obsidian import ObsidianInjector
 from .utils import (
     cidr_match,
@@ -20,6 +20,36 @@ from .utils import (
 )
 
 ASGIApp = Callable[[Dict[str, Any], Callable[[], Awaitable[Dict[str, Any]]], Callable[[Dict[str, Any]], Awaitable[None]]], Awaitable[None]]
+
+
+def extract_tls_fingerprint(scope: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Extract a TLS fingerprint from the ASGI scope (Uvicorn/Hypercorn extensions).
+
+    Approximates JA3 by hashing: TLS version + cipher suite.
+    Returns None if TLS info is not available (e.g. behind a reverse proxy).
+    """
+    try:
+        extensions = scope.get("extensions") or {}
+        tls_info = extensions.get("tls") or {}
+        if not tls_info:
+            return None
+
+        protocol = str(tls_info.get("server_protocol") or tls_info.get("protocol") or "")
+        cipher = str(tls_info.get("server_cipher") or tls_info.get("cipher") or "")
+        version = str(tls_info.get("version") or protocol or "")
+
+        if not cipher and not version:
+            return None
+
+        raw = f"{protocol}|{cipher}|{version}"
+        fp_hash = hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+        # Flag if TLS version is below 1.2
+        min_tls_ok = (not protocol) or protocol in ("TLSv1.3", "TLSv1.2")
+
+        return {"hash": fp_hash, "version": protocol, "cipher": cipher, "min_tls_ok": min_tls_ok}
+    except Exception:
+        return None
 
 
 class UltimateProtectorMiddleware:
@@ -53,6 +83,11 @@ class UltimateProtectorMiddleware:
         )
 
         self.obsidian = ObsidianInjector()
+
+        self.geo_cache = GeoLookupCache(
+            api_url=self.api_url,
+            license_key=self.license_key,
+        )
 
         self.passport_cookie_name = "aura_passport"
         self.passport_cookie_value = hashlib.sha256(("verified" + self.license_key).encode("utf-8")).hexdigest()
@@ -152,6 +187,25 @@ class UltimateProtectorMiddleware:
             "country": country,
         }
 
+        # L1.6 TLS fingerprint enforcement
+        tls_fp = extract_tls_fingerprint(scope)
+        if tls_fp:
+            ctx["tls_hash"] = tls_fp["hash"]
+            ctx["tls_version"] = tls_fp["version"]
+
+            # Block outdated TLS versions (below 1.2)
+            if not tls_fp["min_tls_ok"]:
+                await self.client.log_block("TLS Version Too Low", "tls_version", ctx)
+                await _respond_block(send_wrapped, rules, ip, "TLS Version Too Low")
+                return
+
+            # Check against known-bad fingerprints from intelligence
+            bad_fps = rules.get("bad_tls_fingerprints")
+            if isinstance(bad_fps, list) and tls_fp["hash"] in bad_fps:
+                await self.client.log_block("Bad TLS Fingerprint", "bad_tls_fp", ctx)
+                await _respond_block(send_wrapped, rules, ip, "Bad TLS Fingerprint")
+                return
+
         # L-1 whitelist
         wl = rules.get("whitelist_ips")
         if isinstance(wl, list) and ip in wl:
@@ -176,6 +230,14 @@ class UltimateProtectorMiddleware:
         # L2 geo firewall
         block_geo = rules.get("block_geo")
         if isinstance(block_geo, list) and block_geo:
+            # Geo fallback: resolve country via API when headers are absent
+            if country == "XX":
+                try:
+                    country = await self.geo_cache.lookup(ip)
+                    ctx["country"] = country
+                except Exception:
+                    pass  # fail-open: keep XX
+
             is_whitelist = (rules.get("geo_mode") or "blacklist") == "whitelist"
             in_list = country in block_geo
             if (is_whitelist and not in_list) or ((not is_whitelist) and in_list):

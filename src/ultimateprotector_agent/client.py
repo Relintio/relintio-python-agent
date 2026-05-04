@@ -26,6 +26,7 @@ INTEL_KEYS = [
     "cloudflare_cidrs",
     "bot_ua_regex",
     "banned_referrers",
+    "bad_tls_fingerprints",
 ]
 
 
@@ -451,6 +452,71 @@ class UltimateProtectorClient:
             return []
         # unique
         return sorted(set(ips))
+
+
+class GeoLookupCache:
+    """Async in-memory geo lookup cache with TTL (mirrors Node GeoLookupCache)."""
+
+    def __init__(self, *, api_url: str, license_key: str, ttl_seconds: int = 86400, max_entries: int = 10000) -> None:
+        self.api_url = str(api_url or "").rstrip("/")
+        self.license_key = str(license_key or "")
+        self.ttl_seconds = ttl_seconds
+        self.max_entries = max_entries
+        self._cache: Dict[str, Dict[str, Any]] = {}  # ip -> {country, ts}
+        self._pending: Dict[str, asyncio.Future] = {}  # deduplication
+        self._lock = asyncio.Lock()
+
+    async def lookup(self, ip: str) -> str:
+        ip = normalize_ip(ip)
+        if not ip:
+            return "XX"
+
+        now = int(time.time())
+        hit = self._cache.get(ip)
+        if hit and (now - int(hit.get("ts") or 0)) < self.ttl_seconds:
+            return str(hit.get("country") or "XX")
+
+        # Deduplicate concurrent lookups
+        async with self._lock:
+            if ip in self._pending:
+                return await self._pending[ip]
+
+            fut: asyncio.Future = asyncio.get_running_loop().create_future()
+            self._pending[ip] = fut
+
+        try:
+            country = await self._fetch(ip)
+            self._cache[ip] = {"country": country, "ts": now}
+            self._evict()
+            fut.set_result(country)
+            return country
+        except Exception:
+            fut.set_result("XX")
+            return "XX"
+        finally:
+            self._pending.pop(ip, None)
+
+    async def _fetch(self, ip: str) -> str:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                r = await client.post(
+                    self.api_url + "/agent/geo-lookup",
+                    json={"license_key": self.license_key, "ip": ip},
+                )
+                data = r.json()
+                if isinstance(data, dict) and isinstance(data.get("country"), str) and len(data["country"]) == 2:
+                    return data["country"].upper()
+        except Exception:
+            pass
+        return "XX"
+
+    def _evict(self) -> None:
+        if len(self._cache) <= self.max_entries:
+            return
+        items = sorted(self._cache.items(), key=lambda kv: int(kv[1].get("ts") or 0))
+        drop = max(1, int(self.max_entries * 0.1))
+        for k, _ in items[:drop]:
+            self._cache.pop(k, None)
 
 
 def temp_dir() -> str:
