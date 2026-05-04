@@ -64,7 +64,17 @@ Set `UP_ASGI_APP="module:app"` and it will best-effort wrap that object automati
 - `except_paths`: list[str]
 - `only_regex`: str (Python regex)
 
+## Geo Enrichment
+
+When CDN geo headers (`CF-IPCountry`, etc.) are absent, the agent calls the platform's `/api/agent/geo-lookup` endpoint.
+The server resolves the country using **local MaxMind GeoLite2 databases** — zero external API calls, zero cost, microsecond latency.
+Results are cached in-memory (24h TTL) to minimize round-trips.
+
 ## Changelog
+
+### 0.3.0
+
+- **Geo enrichment architecture hardened** — The server-side `/api/agent/geo-lookup` endpoint now performs local MaxMind GeoLite2 lookups instead of proxying to `ipinfo.io`. Agent behaviour is unchanged; the improvement is server-side.
 
 ### 0.2.0
 
