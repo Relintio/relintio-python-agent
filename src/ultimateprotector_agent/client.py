@@ -138,7 +138,7 @@ class UltimateProtectorClient:
             try:
                 headers = {"X-Agent-Version": self.agent_version}
                 async with httpx.AsyncClient(timeout=5.0) as client:
-                    r = await client.post(self.api_url + "/verify", json=payload, headers=headers)
+                    r = await client.post(self.api_url + "/agent/verify", json=payload, headers=headers)
                     data = r.json()
             except Exception:
                 return  # fail-open
@@ -313,7 +313,7 @@ class UltimateProtectorClient:
     async def _post_log(self, body: Dict[str, Any]) -> None:
         try:
             async with httpx.AsyncClient(timeout=2.0) as client:
-                await client.post(self.api_url + "/log", json=body)
+                await client.post(self.api_url + "/agent/log", json=body)
         except Exception:
             return
 

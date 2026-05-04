@@ -453,7 +453,7 @@ async def _respond_challenge(send: Callable[[Dict[str, Any]], Awaitable[None]], 
         import httpx
 
         async with httpx.AsyncClient(timeout=2.0) as client:
-            r = await client.post(api_url.rstrip("/") + "/challenge/init", json={
+            r = await client.post(api_url.rstrip("/") + "/agent/challenge/init", json={
                 "license_key": license_key,
                 "return_url": current_url,
             })
