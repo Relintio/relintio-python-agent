@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import threading
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -191,12 +192,51 @@ class UltimateProtectorMiddleware:
         self.passport_cookie_name = "aura_passport"
         self.passport_cookie_value = hashlib.sha256(("verified" + self.license_key).encode("utf-8")).hexdigest()
 
+        # Heartbeat: background-threaded ping every 5 minutes (non-blocking)
+        self._heartbeat_interval = 300  # 5 minutes
+        self._heartbeat_last_at = 0.0
+        self._heartbeat_lock = threading.Lock()
+
+    def _send_heartbeat_sync(self, domain: str) -> None:
+        """Background-threaded heartbeat POST. Runs outside the event loop.
+
+        Uses a synchronous HTTP client with a 2-second timeout.
+        All errors are silently swallowed — heartbeat is best-effort.
+        """
+        try:
+            import httpx as _httpx
+            with _httpx.Client(timeout=2.0) as client:
+                client.post(self.api_url + "/agent/heartbeat", json={
+                    "license_key": self.license_key,
+                    "domain": domain,
+                    "agent_version": UltimateProtectorClient.agent_version,
+                    "timestamp": int(time.time()),
+                })
+        except Exception:
+            pass
+
+    def _maybe_heartbeat(self, domain: str) -> None:
+        """Throttled heartbeat trigger. Spawns a daemon thread to avoid blocking."""
+        now = time.monotonic()
+        with self._heartbeat_lock:
+            if (now - self._heartbeat_last_at) < self._heartbeat_interval:
+                return
+            self._heartbeat_last_at = now
+        t = threading.Thread(target=self._send_heartbeat_sync, args=(domain,), daemon=True)
+        t.start()
+
     async def __call__(self, scope: Dict[str, Any], receive: Callable[[], Awaitable[Dict[str, Any]]], send: Callable[[Dict[str, Any]], Awaitable[None]]):
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
         path = str(scope.get("path") or "/")
+
+        # Non-blocking heartbeat (threaded, throttled internally)
+        _hb_headers = _headers_to_dict(scope.get("headers") or [])
+        _hb_host = _hb_headers.get("host", "unknown").split(":")[0]
+        self._maybe_heartbeat(_hb_host)
+
         if not should_protect_request(
             path=path,
             only_paths=self.only_paths,
