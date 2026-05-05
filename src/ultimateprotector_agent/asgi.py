@@ -223,7 +223,7 @@ class UltimateProtectorMiddleware:
             set_cookie = _build_cookie(
                 name=self.passport_cookie_name,
                 value=self.passport_cookie_value,
-                max_age=86400,
+                max_age=604800,
                 secure=secure,
             )
 
@@ -231,7 +231,10 @@ class UltimateProtectorMiddleware:
             return
 
         cookies = parse_cookie_header(headers.get("cookie", ""))
-        if cookies.get(self.passport_cookie_name) == self.passport_cookie_value:
+        if (
+            cookies.get(self.passport_cookie_name) == self.passport_cookie_value
+            or cookies.get("up_passport") == self.passport_cookie_value
+        ):
             ip = normalize_ip(_client_ip_from_scope(scope))
             ua = headers.get("user-agent", "")
             await self.client.log_allow_verified_human(

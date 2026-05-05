@@ -32,7 +32,7 @@ INTEL_KEYS = [
 
 class UltimateProtectorClient:
     agent_kind = "python"
-    agent_version = "0.5.0"
+    agent_version = "0.6.0"
     protocol_version = 1
     capabilities = ["enforce:block", "enforce:challenge", "telemetry:v1", "obsidian"]
 
@@ -86,7 +86,7 @@ class UltimateProtectorClient:
                 return False
             ts_raw, sig = decoded.split("::", 1)
             ts = int(ts_raw)
-            if time.time() - ts > 60:
+            if time.time() - ts > 120:
                 return False
             raw = f"{ts}|{self.license_key}".encode("utf-8")
             calc = hmac_sha256(self.license_key.encode("utf-8"), raw)
