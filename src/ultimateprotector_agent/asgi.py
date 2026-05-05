@@ -242,17 +242,17 @@ class UltimateProtectorMiddleware:
             await _respond_block(send_wrapped, rules, ip, "Global Blocklist")
             return
 
+        # Geo fallback — always resolve country via API when CDN headers are absent
+        if country == "XX":
+            try:
+                country = await self.geo_cache.lookup(ip)
+                ctx["country"] = country
+            except Exception:
+                pass  # fail-open: keep XX
+
         # L2 geo firewall
         block_geo = rules.get("block_geo")
         if isinstance(block_geo, list) and block_geo:
-            # Geo fallback: resolve country via API when headers are absent
-            if country == "XX":
-                try:
-                    country = await self.geo_cache.lookup(ip)
-                    ctx["country"] = country
-                except Exception:
-                    pass  # fail-open: keep XX
-
             is_whitelist = (rules.get("geo_mode") or "blacklist") == "whitelist"
             in_list = country in block_geo
             if (is_whitelist and not in_list) or ((not is_whitelist) and in_list):
