@@ -47,6 +47,34 @@ The platform can generate a `sitecustomize.py` helper inside the **Python auto b
 If that file is on `PYTHONPATH`, Python auto-imports it on startup.
 Set `UP_ASGI_APP="module:app"` and it will best-effort wrap that object automatically (fail-open).
 
+## Risk Scoring Engine (v0.5.0+)
+
+Every request is evaluated using an **additive 0-100 signal-based score**. Signals include:
+
+| Signal | Weight | Description |
+|---|---|---|
+| Empty User-Agent | +50 | No UA header sent |
+| Short User-Agent | +25 | UA < 20 characters |
+| No Accept-Language | +20 | Missing browser locale header |
+| Generic Accept | +15 | Wildcard `*/*` only |
+| Connection: close | +10 | Non-persistent connection |
+| POST without Referer | +15 | Form submission without origin |
+| Rate burst | +35 | Token-bucket exhaustion |
+
+### Response Tiers
+
+| Tier | Score Range | Behavior |
+|---|---|---|
+| **ALLOW** | 0–39 | Request proceeds normally |
+| **SLOW** | 40–59 | 2-second `asyncio.sleep` to exhaust scanners |
+| **CHALLENGE** | 60–74 | Browser verification challenge |
+| **DECOY** | 75–84 | Serves fake maintenance page |
+| **BLOCK** | 85–100 | Hard block with configured response |
+
+### Token-Bucket Rate Limiter
+
+Default: **8 tokens/sec**, burst capacity of **24**. Route-aware multipliers give extra capacity to static assets. Memory-safe with 5-minute eviction via `asyncio`-compatible dict.
+
 ## Notes
 
 - PyPI distribution name: `auraprotector-agent`
@@ -71,6 +99,13 @@ The server resolves the country using **local MaxMind GeoLite2 databases** — z
 Results are cached in-memory (24h TTL) to minimize round-trips.
 
 ## Changelog
+
+### 0.5.0
+
+- **Additive risk-scoring engine** — 0-100 signal-based scoring with 7 weighted signals.
+- **5-tier graduated response** — ALLOW, SLOW (`asyncio.sleep(2.0)`), CHALLENGE, DECOY, BLOCK.
+- **Token-bucket rate limiter** — Replaces fixed-window counter. 8 tokens/sec, 24 burst, route-aware multipliers.
+- **`risk_score` telemetry** — Agent-calculated score forwarded to server in log payload.
 
 ### 0.3.0
 
