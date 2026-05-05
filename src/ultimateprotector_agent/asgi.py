@@ -18,8 +18,107 @@ from .utils import (
     parse_cookie_header,
     should_protect_request,
 )
+import re as _re
 
 ASGIApp = Callable[[Dict[str, Any], Callable[[], Awaitable[Dict[str, Any]]], Callable[[Dict[str, Any]], Awaitable[None]]], Awaitable[None]]
+
+# --- Additive scoring thresholds (ported from OG engine) ---
+_THRESHOLDS = {"ALLOW": 0, "SLOW": 40, "CHALLENGE": 60, "DECOY": 75, "BLOCK": 85}
+_RL_RATE_PER_SEC = 8
+_RL_BURST = 24
+_RL_ROUTE_MULTIPLIERS = [
+    (_re.compile(r"^/login", _re.IGNORECASE), 0.4),
+    (_re.compile(r"^/auth", _re.IGNORECASE), 0.4),
+    (_re.compile(r"^/api/", _re.IGNORECASE), 0.7),
+    (_re.compile(r"^/assets/", _re.IGNORECASE), 2.0),
+    (_re.compile(r"^/wp-login", _re.IGNORECASE), 0.4),
+    (_re.compile(r"^/wp-admin", _re.IGNORECASE), 0.5),
+]
+_DECOY_HTML = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Scheduled Maintenance</title><style>body{background:#0a0a0a;color:#aaa;font-family:system-ui;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0}.box{text-align:center;max-width:480px}h1{font-size:1.5rem;color:#fff;margin:0 0 1rem}p{color:#666;font-size:.875rem}</style></head><body><div class="box"><h1>Scheduled Maintenance</h1><p>We are currently performing scheduled maintenance. Please try again later.</p><p style="color:#444;font-size:.75rem;margin-top:2rem">ETA: ~15 minutes</p></div></body></html>'
+
+# Per-IP token-bucket state (module-level dict)
+_rl_buckets: Dict[str, Dict[str, float]] = {}
+_rl_last_evict: float = 0.0
+
+
+def _route_multiplier(path: str) -> float:
+    for rx, m in _RL_ROUTE_MULTIPLIERS:
+        if rx.search(path):
+            return m
+    return 1.0
+
+
+def _consume_token(ip: str, mult: float) -> bool:
+    """Returns True if rate exceeded."""
+    global _rl_last_evict
+    now = time.monotonic()
+    bucket = _rl_buckets.get(ip)
+    if bucket is None:
+        bucket = {"ts": now, "tokens": float(_RL_BURST)}
+        _rl_buckets[ip] = bucket
+
+    elapsed = now - bucket["ts"]
+    added = elapsed * _RL_RATE_PER_SEC * mult
+    bucket["tokens"] = min(_RL_BURST * mult, bucket["tokens"] + added)
+    bucket["ts"] = now
+
+    if bucket["tokens"] >= 1:
+        bucket["tokens"] -= 1
+        exceeded = False
+    else:
+        exceeded = True
+
+    # Evict stale entries every 5 minutes
+    if now - _rl_last_evict > 300:
+        _rl_last_evict = now
+        stale = [k for k, v in _rl_buckets.items() if now - v["ts"] > 120]
+        for k in stale:
+            del _rl_buckets[k]
+
+    return exceeded
+
+
+def _score_request(headers: Dict[str, str], ua: str, method: str, path: str, ip: str) -> tuple:
+    """Returns (score: int, reasons: list[str])."""
+    score = 0
+    reasons: list = []
+
+    # Token-bucket rate limit
+    mult = _route_multiplier(path)
+    if _consume_token(ip, mult):
+        score += 35
+        reasons.append("rate_burst")
+
+    # UA quality signals
+    if not ua:
+        score += 50
+        reasons.append("ua_empty")
+    elif len(ua) < 10:
+        score += 25
+        reasons.append("ua_too_short")
+
+    # Missing Accept-Language
+    if not headers.get("accept-language"):
+        score += 20
+        reasons.append("no_accept_language")
+
+    # Missing or generic Accept
+    accept = headers.get("accept", "")
+    if not accept or accept == "*/*":
+        score += 15
+        reasons.append("generic_accept")
+
+    # Connection: close
+    if headers.get("connection", "").lower() == "close":
+        score += 10
+        reasons.append("conn_close")
+
+    # POST with no Referer
+    if method == "POST" and not headers.get("referer"):
+        score += 15
+        reasons.append("post_no_referer")
+
+    return (max(0, min(100, score)), reasons)
 
 
 def extract_tls_fingerprint(scope: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -346,6 +445,35 @@ class UltimateProtectorMiddleware:
                         await _respond_block(send_wrapped, rules, ip, "Bad Referrer")
                         return
 
+        # --- Deep Scan: Additive Scoring Engine ---
+        risk_score, score_reasons = _score_request(headers, ua, method, path, ip)
+        ctx["risk_score"] = risk_score
+
+        if risk_score >= _THRESHOLDS["BLOCK"]:
+            await self.client.log_block(
+                f"High Risk Score ({risk_score}): {', '.join(score_reasons)}", "high_risk_score", ctx
+            )
+            await _respond_block(send_wrapped, rules, ip, "Risk Assessment")
+            return
+        if risk_score >= _THRESHOLDS["DECOY"]:
+            await self.client.log_block(
+                f"Decoy Score ({risk_score}): {', '.join(score_reasons)}", "decoy", ctx
+            )
+            await _respond_decoy(send_wrapped, rules)
+            return
+        if risk_score >= _THRESHOLDS["CHALLENGE"]:
+            await self.client.log_challenge(
+                f"Challenge Score ({risk_score}): {', '.join(score_reasons)}", "challenge_score", ctx
+            )
+            await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
+            return
+        if risk_score >= _THRESHOLDS["SLOW"]:
+            await self.client.log_challenge(
+                f"Slow Score ({risk_score}): {', '.join(score_reasons)}", "slow", ctx
+            )
+            await asyncio.sleep(2.0)
+            # continues to allow after delay
+
         await self.client.log_allow("Clean Traffic", None, ctx)
         await self.app(scope, receive, send_wrapped)
 
@@ -488,6 +616,11 @@ async def _respond_challenge(send: Callable[[Dict[str, Any]], Awaitable[None]], 
 
     location = base_url + "/security-check?" + urlencode({"license_key": license_key, "return_url": current_url})
     await _send_redirect(send, 302, location)
+
+
+async def _respond_decoy(send: Callable[[Dict[str, Any]], Awaitable[None]], rules: Mapping[str, Any]):
+    html = rules.get("cloak_html") if isinstance(rules.get("cloak_html"), str) and rules.get("cloak_html") else _DECOY_HTML
+    await _send_html(send, 200, html)
 
 
 async def _respond_block(send: Callable[[Dict[str, Any]], Awaitable[None]], rules: Mapping[str, Any], ip: str, reason: str):
