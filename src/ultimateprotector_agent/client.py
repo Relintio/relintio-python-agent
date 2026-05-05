@@ -64,6 +64,9 @@ class UltimateProtectorClient:
         self._blocked_ip_set = None
         self._blocked_ip_set_version = None
 
+        # Server-side cache invalidation version
+        self._rules_version = 0
+
         # RDNS cache
         self.rdns_ttl_seconds = 86400
         self.rdns_max_entries = 5000
@@ -165,13 +168,22 @@ class UltimateProtectorClient:
                     decoded = self._decrypt_rules_payload(str(data["payload"]))
                     if isinstance(decoded, dict):
                         merged = dict(decoded)
-                        if isinstance(self.rules, dict):
+
+                        # Detect remote cache purge: if server's rules_version changed,
+                        # discard stale intel instead of merging.
+                        server_rv = int(data.get("rules_version") or merged.get("rules_version") or 0)
+                        if server_rv > self._rules_version and self._rules_version > 0:
+                            # Purge signal — accept payload as-is, drop old intel.
+                            self._blocked_ip_set = None
+                            self._blocked_ip_set_version = None
+                        elif isinstance(self.rules, dict):
                             for k in INTEL_KEYS:
                                 if k in merged and merged.get(k) is None:
                                     merged[k] = self.rules.get(k)
                             if "global_blocked_ips" in merged and merged.get("global_blocked_ips") is None:
                                 merged["global_blocked_ips"] = self.rules.get("global_blocked_ips")
 
+                        self._rules_version = server_rv
                         self.status = "success"
                         self.rules = merged
                         self.synced_at = now
