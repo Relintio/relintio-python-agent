@@ -27,12 +27,15 @@ INTEL_KEYS = [
     "bot_ua_regex",
     "banned_referrers",
     "bad_tls_fingerprints",
+    "scanner_keywords",
+    "honeypot_headers",
+    "blocked_cidrs",
 ]
 
 
 class UltimateProtectorClient:
     agent_kind = "python"
-    agent_version = "0.8.0"
+    agent_version = "0.9.0"
     protocol_version = 1
     capabilities = ["enforce:block", "enforce:challenge", "telemetry:v1", "obsidian"]
 

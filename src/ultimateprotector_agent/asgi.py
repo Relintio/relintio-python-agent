@@ -79,7 +79,7 @@ def _consume_token(ip: str, mult: float) -> bool:
     return exceeded
 
 
-def _score_request(headers: Dict[str, str], ua: str, method: str, path: str, ip: str) -> tuple:
+def _score_request(headers: Dict[str, str], ua: str, method: str, path: str, ip: str, rules: Optional[Dict[str, Any]] = None) -> tuple:
     """Returns (score: int, reasons: list[str])."""
     score = 0
     reasons: list = []
@@ -118,6 +118,17 @@ def _score_request(headers: Dict[str, str], ua: str, method: str, path: str, ip:
     if method == "POST" and not headers.get("referer"):
         score += 15
         reasons.append("post_no_referer")
+
+    # Scanner keyword match in UA (soft signal via scoring, not hard block)
+    if rules and isinstance(rules, dict):
+        scanner_keywords = rules.get("scanner_keywords")
+        if isinstance(scanner_keywords, list) and scanner_keywords and ua:
+            ua_lower = ua.lower()
+            for kw in scanner_keywords:
+                if isinstance(kw, str) and kw and kw.lower() in ua_lower:
+                    score += 40
+                    reasons.append("scanner_keyword")
+                    break
 
     return (max(0, min(100, score)), reasons)
 
@@ -405,6 +416,25 @@ class UltimateProtectorMiddleware:
                 await _respond_soft_block(send_wrapped, rules, ip, "Geo Firewall")
                 return
 
+        # L2.5 CIDR infrastructure blocking
+        blocked_cidrs = rules.get("blocked_cidrs")
+        if isinstance(blocked_cidrs, list) and blocked_cidrs:
+            for cidr_entry in blocked_cidrs:
+                if isinstance(cidr_entry, str) and cidr_entry and cidr_match(ip, cidr_entry):
+                    await self.client.log_block("Blocked CIDR", "blocked_cidr", ctx)
+                    await _respond_block(send_wrapped, rules, ip, "Blocked CIDR")
+                    return
+
+        # L2.7 Honeypot header detection
+        honeypot_headers = rules.get("honeypot_headers")
+        if isinstance(honeypot_headers, list) and honeypot_headers:
+            for hp_header in honeypot_headers:
+                hp_key = str(hp_header).lower() if hp_header else ""
+                if hp_key and headers.get(hp_key):
+                    await self.client.log_block("Honeypot Header", "honeypot_header", ctx)
+                    await _respond_block(send_wrapped, rules, ip, "Honeypot Header")
+                    return
+
         # L3 scanner UAs
         scanner_uas = rules.get("scanner_uas")
         if isinstance(scanner_uas, list):
@@ -492,7 +522,7 @@ class UltimateProtectorMiddleware:
                         return
 
         # --- Deep Scan: Additive Scoring Engine ---
-        risk_score, score_reasons = _score_request(headers, ua, method, path, ip)
+        risk_score, score_reasons = _score_request(headers, ua, method, path, ip, rules)
         ctx["risk_score"] = risk_score
 
         if risk_score >= _THRESHOLDS["BLOCK"]:
