@@ -690,8 +690,9 @@ async def _respond_challenge(send: Callable[[Dict[str, Any]], Awaitable[None]], 
         await _send_redirect(send, 302, location)
         return
 
-    location = base_url + "/security-check?" + urlencode({"license_key": license_key, "return_url": current_url})
-    await _send_redirect(send, 302, location)
+    # Fallback: serve block page instead of leaking license_key in URL
+    ip = "0.0.0.0"
+    await _send_html(send, 403, _branded_block_html(ip, "Verification Required"))
 
 
 async def _respond_decoy(send: Callable[[Dict[str, Any]], Awaitable[None]], rules: Mapping[str, Any]):

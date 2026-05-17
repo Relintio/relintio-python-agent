@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac as _hmac
 import json
 import os
 import random
@@ -203,7 +204,6 @@ class UltimateProtectorClient:
 
     def _decrypt_rules_payload(self, b64: str) -> Optional[Dict[str, Any]]:
         try:
-            import hmac as _hmac
 
             raw = base64.b64decode(b64)
             # Wire format: IV[16] + ciphertext[N] + HMAC-SHA256[32]
@@ -230,10 +230,40 @@ class UltimateProtectorClient:
         except Exception:
             return None
 
+    @property
+    def _cache_mac_path(self) -> str:
+        return self.cache_path + ".mac"
+
     def _load_from_disk(self) -> None:
         try:
             with open(self.cache_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                raw = f.read()
+            # Verify HMAC integrity — prevents cache poisoning on shared hosting
+            try:
+                with open(self._cache_mac_path, "r", encoding="utf-8") as mf:
+                    stored_mac = mf.read().strip()
+                expected_mac = _hmac.new(
+                    self.license_key.encode("utf-8"), raw.encode("utf-8"), digestmod=hashlib.sha256
+                ).hexdigest()
+                if not stored_mac or not _hmac.compare_digest(expected_mac, stored_mac):
+                    # HMAC mismatch — cache was tampered with, delete and re-fetch
+                    try:
+                        os.unlink(self.cache_path)
+                    except OSError:
+                        pass
+                    try:
+                        os.unlink(self._cache_mac_path)
+                    except OSError:
+                        pass
+                    return
+            except FileNotFoundError:
+                # No MAC file — legacy cache or first run; delete and re-fetch
+                try:
+                    os.unlink(self.cache_path)
+                except OSError:
+                    pass
+                return
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 return
             if data.get("status") == "expired":
@@ -253,10 +283,19 @@ class UltimateProtectorClient:
             payload = {"synced_at": int(self.synced_at), "status": self.status}
             if self.status == "success":
                 payload["rules"] = self.rules
+            json_str = json.dumps(payload)
             tmp = self.cache_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f)
+                f.write(json_str)
             os.replace(tmp, self.cache_path)
+            # Write HMAC sidecar for integrity verification on next read
+            mac = _hmac.new(
+                self.license_key.encode("utf-8"), json_str.encode("utf-8"), digestmod=hashlib.sha256
+            ).hexdigest()
+            mac_tmp = self._cache_mac_path + ".tmp"
+            with open(mac_tmp, "w", encoding="utf-8") as f:
+                f.write(mac)
+            os.replace(mac_tmp, self._cache_mac_path)
         except Exception:
             return
 
@@ -550,15 +589,11 @@ def pkcs7_unpad(data: bytes) -> bytes:
 
 
 def hmac_sha256(key: bytes, msg: bytes) -> bytes:
-    import hmac
-
-    return hmac.new(key, msg, digestmod=hashlib.sha256).hexdigest().encode("utf-8")
+    return _hmac.new(key, msg, digestmod=hashlib.sha256).hexdigest().encode("utf-8")
 
 
 def safe_equals(a: bytes, b: bytes) -> bool:
     try:
-        import hmac
-
-        return hmac.compare_digest(a, b)
+        return _hmac.compare_digest(a, b)
     except Exception:
         return False
