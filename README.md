@@ -19,7 +19,7 @@ app = FastAPI()
 app.add_middleware(
     UltimateProtectorMiddleware,
     license_key="UP_LIVE_...",
-    api_url="https://YOUR_CLOUD/api",
+    api_url="https://auraguardian.co/api",
 )
 
 ```
@@ -38,7 +38,7 @@ app = wrap_asgi_app(FastAPI())
 
 # env:
 # UP_LICENSE_KEY=UP_LIVE_...
-# UP_API_URL=https://YOUR_CLOUD/api
+# UP_API_URL=https://auraguardian.co/api
 ```
 
 ### Optional: sitecustomize bootstrap
@@ -85,7 +85,7 @@ Default: **8 tokens/sec**, burst capacity of **24**. Route-aware multipliers giv
 ## Options
 
 - `license_key` (required)
-- `api_url` (required) e.g. `https://cloud.example/api`
+- `api_url` (required) e.g. `https://auraguardian.co/api`
 - `sync_interval_seconds` (default: `60`)
 - `allow_sample_rate` (default: `0.01`)
 - `only_paths`: list[str] exact (`/checkout`) or prefix (`/product/*`)
