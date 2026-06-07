@@ -47,7 +47,7 @@ The platform can generate a `sitecustomize.py` helper inside the **Python auto b
 If that file is on `PYTHONPATH`, Python auto-imports it on startup.
 Set `UP_ASGI_APP="module:app"` and it will best-effort wrap that object automatically (fail-open).
 
-## Risk Scoring Engine (v0.5.0+)
+## Risk Scoring Engine (v0.9.3)
 
 Every request is evaluated using an **additive 0-100 signal-based score**. Signals include:
 

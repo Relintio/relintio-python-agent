@@ -36,7 +36,7 @@ INTEL_KEYS = [
 
 class UltimateProtectorClient:
     agent_kind = "python"
-    agent_version = "0.9.1"
+    agent_version = "0.9.3"
     protocol_version = 1
     capabilities = ["enforce:block", "enforce:challenge", "telemetry:v1", "obsidian"]
 
