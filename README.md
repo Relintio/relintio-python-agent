@@ -100,6 +100,11 @@ Results are cached in-memory (24h TTL) to minimize round-trips.
 
 ## Changelog
 
+### 0.9.3
+
+- **Import path alignment** - `auraprotector_agent` is now the documented import path, with `ultimateprotector_agent` kept as a compatibility alias.
+- **Version telemetry alignment** - Runtime telemetry now reports `0.9.3`, matching the PyPI package version and release tag.
+
 ### 0.5.0
 
 - **Additive risk-scoring engine** — 0-100 signal-based scoring with 7 weighted signals.
