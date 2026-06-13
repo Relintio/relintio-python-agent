@@ -163,6 +163,52 @@ def extract_tls_fingerprint(scope: Mapping[str, Any]) -> Optional[Dict[str, Any]
         return None
 
 
+def _evaluate_custom_waf_rules(waf_rules: List[Dict[str, Any]], ctx: Dict[str, Any], headers: Dict[str, str]) -> Optional[Dict[str, str]]:
+    for rule in waf_rules:
+        if not isinstance(rule, dict):
+            continue
+        rule_type = rule.get("type")
+        value = rule.get("value")
+        action = rule.get("action") or "block"
+        if not rule_type or not value:
+            continue
+
+        try:
+            if rule_type == "ip_block":
+                if "/" in value:
+                    if cidr_match(ctx["ip"], value):
+                        return {"type": rule_type, "value": value, "action": action}
+                elif ctx["ip"] == value:
+                    return {"type": rule_type, "value": value, "action": action}
+            
+            elif rule_type == "path_block":
+                pattern = value
+                if not pattern.startswith("/") and not pattern.startswith("#") and not pattern.startswith("~"):
+                    pattern = value
+                re_obj = compile_php_like_regex(pattern)
+                if re_obj and re_obj.search(ctx["path"]):
+                    return {"type": rule_type, "value": value, "action": action}
+            
+            elif rule_type == "header_match":
+                colon_idx = value.find(":")
+                if colon_idx == -1:
+                    if value.lower() in headers:
+                        return {"type": rule_type, "value": value, "action": action}
+                else:
+                    header_name = value[:colon_idx].strip().lower()
+                    header_val = value[colon_idx + 1:].strip().lower()
+                    actual = headers.get(header_name, "").lower()
+                    if actual and header_val in actual:
+                        return {"type": rule_type, "value": value, "action": action}
+
+            elif rule_type == "ua_block":
+                if ctx["ua"] and value.lower() in ctx["ua"].lower():
+                    return {"type": rule_type, "value": value, "action": action}
+        except Exception:
+            pass
+    return None
+
+
 class UltimateProtectorMiddleware:
     def __init__(
         self,
@@ -316,6 +362,18 @@ class UltimateProtectorMiddleware:
         if not isinstance(rules, dict):
             await self.app(scope, receive, send)
             return
+
+        # Check server-provided bypass_paths
+        bypass_paths = rules.get("bypass_paths")
+        if isinstance(bypass_paths, list) and bypass_paths:
+            if not should_protect_request(
+                path=path,
+                only_paths=None,
+                except_paths=bypass_paths,
+                only_regex=None,
+            ):
+                await self.app(scope, receive, send)
+                return
 
         # Obsidian hooks (response transform)
         send_wrapped = send
@@ -520,6 +578,22 @@ class UltimateProtectorMiddleware:
                         await self.client.log_block("Bad Referrer", "bad_referrer", ctx)
                         await _respond_block(send_wrapped, rules, ip, "Bad Referrer")
                         return
+
+        # L5.5 Custom WAF rules
+        custom_waf_rules = rules.get("custom_waf_rules")
+        if isinstance(custom_waf_rules, list) and custom_waf_rules:
+            waf_result = _evaluate_custom_waf_rules(custom_waf_rules, ctx, headers)
+            if waf_result:
+                if waf_result["action"] == "block":
+                    await self.client.log_block(f"Custom WAF: {waf_result['type']}", "custom_waf", ctx)
+                    await _respond_block(send_wrapped, rules, ip, "Custom WAF Rule")
+                    return
+                elif waf_result["action"] == "challenge":
+                    await self.client.log_challenge(f"Custom WAF: {waf_result['type']}", "custom_waf", ctx)
+                    await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
+                    return
+                elif waf_result["action"] == "log":
+                    await self.client.log_allow(f"Custom WAF (log-only): {waf_result['type']}", "custom_waf_log", ctx)
 
         # --- Deep Scan: Additive Scoring Engine ---
         risk_score, score_reasons = _score_request(headers, ua, method, path, ip, rules)

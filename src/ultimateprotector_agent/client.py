@@ -167,6 +167,14 @@ class UltimateProtectorClient:
                 self._save_to_disk()
                 return
 
+            # Quota exceeded: fail-open, stop protecting temporarily.
+            if isinstance(data, dict) and data.get("status") == "quota_exceeded":
+                self.status = "expired"
+                self.rules = None
+                self.synced_at = now
+                self._save_to_disk()
+                return
+
             if isinstance(data, dict) and data.get("status") == "success":
                 if data.get("encrypted") is True and data.get("payload"):
                     decoded = self._decrypt_rules_payload(str(data["payload"]))
