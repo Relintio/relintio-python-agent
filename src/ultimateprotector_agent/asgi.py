@@ -431,6 +431,13 @@ class UltimateProtectorMiddleware:
                 await self.client.log_allow("SEO Safety", None, ctx)
                 await self.app(scope, receive, send_wrapped)
                 return
+            # Social preview bots (Slack, Discord, Telegram, WhatsApp) use cloud
+            # infra without consistent rDNS — allow by UA match when SEO is ON.
+            _social_tokens = ["slackbot", "slack-imgproxy", "discordbot", "telegrambot", "whatsapp"]
+            if any(t in ua.lower() for t in _social_tokens):
+                await self.client.log_allow("SEO Safety (Social Preview)", None, ctx)
+                await self.app(scope, receive, send_wrapped)
+                return
         else:
             # SEO safety OFF: ALL bots are denied.
             # Verified real crawlers → soft block (no ban). Fakes → hard block (ban).
