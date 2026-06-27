@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 
-from auraprotector_agent.asgi import UltimateProtectorMiddleware
+from relintio_agent.asgi import UltimateProtectorMiddleware
 
 app = FastAPI()
 

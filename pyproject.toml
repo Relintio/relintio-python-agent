@@ -3,9 +3,9 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "auraprotector-agent"
+name = "relintio-agent"
 version = "0.9.5"
-description = "AuraProtector in-process agent for Python ASGI runtimes."
+description = "RelintioAgent in-process agent for Python ASGI runtimes."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Proprietary"
@@ -16,9 +16,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/auraguard-co/AuraProtector"
-Repository = "https://github.com/auraguard-co/AuraProtector"
-Issues = "https://github.com/auraguard-co/AuraProtector/issues"
+Homepage = "https://github.com/relintio/Relintio"
+Repository = "https://github.com/relintio/Relintio"
+Issues = "https://github.com/relintio/Relintio/issues"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -1,4 +1,4 @@
-# auraprotector-agent (Python)
+# relintio-agent (Python)
 
 > **Note on Features & Quotas**: Advanced features (like Bot Challenge and Custom Shield Pages) are tied to your subscription plan. If you exceed your monthly API quota, the agent will operate in a degraded mode (basic protection) before ultimately failing-open to prevent locking you out of your own site. All configuration rules are centrally managed via the dashboard.
 
@@ -7,21 +7,21 @@ Python in-process agent for ASGI runtimes (FastAPI/Starlette/etc).
 ## Install
 
 ```bash
-pip install auraprotector-agent
+pip install relintio-agent
 ```
 
 ## FastAPI usage
 
 ```py
 from fastapi import FastAPI
-from auraprotector_agent.asgi import UltimateProtectorMiddleware
+from relintio_agent.asgi import UltimateProtectorMiddleware
 
 app = FastAPI()
 
 app.add_middleware(
     UltimateProtectorMiddleware,
     license_key="UP_LIVE_...",
-    api_url="https://auraguardian.co/api",
+    api_url="https://relintio.com/api",
 )
 
 ```
@@ -34,13 +34,13 @@ wrap the ASGI app using env vars:
 ```py
 import os
 from fastapi import FastAPI
-from auraprotector_agent import wrap_asgi_app
+from relintio_agent import wrap_asgi_app
 
 app = wrap_asgi_app(FastAPI())
 
 # env:
 # UP_LICENSE_KEY=UP_LIVE_...
-# UP_API_URL=https://auraguardian.co/api
+# UP_API_URL=https://relintio.com/api
 ```
 
 ### Optional: sitecustomize bootstrap
@@ -79,15 +79,15 @@ Default: **8 tokens/sec**, burst capacity of **24**. Route-aware multipliers giv
 
 ## Notes
 
-- PyPI distribution name: `auraprotector-agent`
-- Import path: `auraprotector_agent` (recommended)
+- PyPI distribution name: `relintio-agent`
+- Import path: `relintio_agent` (recommended)
 - Legacy import path still supported: `ultimateprotector_agent`
 
 
 ## Options
 
 - `license_key` (required)
-- `api_url` (required) e.g. `https://auraguardian.co/api`
+- `api_url` (required) e.g. `https://relintio.com/api`
 - `sync_interval_seconds` (default: `60`)
 - `allow_sample_rate` (default: `0.01`)
 - `only_paths`: list[str] exact (`/checkout`) or prefix (`/product/*`)
@@ -104,7 +104,7 @@ Results are cached in-memory (24h TTL) to minimize round-trips.
 
 ### 0.9.3
 
-- **Import path alignment** - `auraprotector_agent` is now the documented import path, with `ultimateprotector_agent` kept as a compatibility alias.
+- **Import path alignment** - `relintio_agent` is now the documented import path, with `ultimateprotector_agent` kept as a compatibility alias.
 - **Version telemetry alignment** - Runtime telemetry now reports `0.9.3`, matching the PyPI package version and release tag.
 
 ### 0.5.0
