@@ -246,7 +246,7 @@ class UltimateProtectorMiddleware:
             license_key=self.license_key,
         )
 
-        self.passport_cookie_name = "aura_passport"
+        self.passport_cookie_name = "relintio_passport"
         self.passport_cookie_value = hashlib.sha256(("verified" + self.license_key).encode("utf-8")).hexdigest()
 
         # Heartbeat: background-threaded ping every 5 minutes (non-blocking)
