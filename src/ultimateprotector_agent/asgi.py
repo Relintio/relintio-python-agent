@@ -375,6 +375,16 @@ class UltimateProtectorMiddleware:
                 await self.app(scope, receive, send)
                 return
 
+        is_curl_safe = False
+        curl_safety_paths = rules.get("curl_safety_paths")
+        if isinstance(curl_safety_paths, list) and curl_safety_paths:
+            is_curl_safe = not should_protect_request(
+                path=path,
+                only_paths=None,
+                except_paths=curl_safety_paths,
+                only_regex=None,
+            )
+
         # Obsidian hooks (response transform)
         send_wrapped = send
         if rules.get("obsidian_active"):
@@ -501,23 +511,24 @@ class UltimateProtectorMiddleware:
                     return
 
         # L3 scanner UAs
-        scanner_uas = rules.get("scanner_uas")
-        if isinstance(scanner_uas, list):
-            ua_lower = ua.lower()
-            for bad in scanner_uas:
-                if isinstance(bad, str) and bad and bad.lower() in ua_lower:
-                    await self.client.log_block("Bot Signature", "bot_signature", ctx)
-                    await _respond_block(send_wrapped, rules, ip, "Bot Signature")
-                    return
+        if not is_curl_safe:
+            scanner_uas = rules.get("scanner_uas")
+            if isinstance(scanner_uas, list):
+                ua_lower = ua.lower()
+                for bad in scanner_uas:
+                    if isinstance(bad, str) and bad and bad.lower() in ua_lower:
+                        await self.client.log_block("Bot Signature", "bot_signature", ctx)
+                        await _respond_block(send_wrapped, rules, ip, "Bot Signature")
+                        return
 
-        # L3 bot regex
-        bot_ua_regex = rules.get("bot_ua_regex")
-        if isinstance(bot_ua_regex, str) and bot_ua_regex:
-            re_obj = compile_php_like_regex(bot_ua_regex)
-            if re_obj and re_obj.search(ua):
-                await self.client.log_block("Bot Regex", "bot_regex", ctx)
-                await _respond_block(send_wrapped, rules, ip, "Bot Regex")
-                return
+            # L3 bot regex
+            bot_ua_regex = rules.get("bot_ua_regex")
+            if isinstance(bot_ua_regex, str) and bot_ua_regex:
+                re_obj = compile_php_like_regex(bot_ua_regex)
+                if re_obj and re_obj.search(ua):
+                    await self.client.log_block("Bot Regex", "bot_regex", ctx)
+                    await _respond_block(send_wrapped, rules, ip, "Bot Regex")
+                    return
 
         # L4 VPN shield (heuristics)
         if rules.get("block_vpn"):
@@ -602,34 +613,35 @@ class UltimateProtectorMiddleware:
                 elif waf_result["action"] == "log":
                     await self.client.log_allow(f"Custom WAF (log-only): {waf_result['type']}", "custom_waf_log", ctx)
 
-        # --- Deep Scan: Additive Scoring Engine ---
-        risk_score, score_reasons = _score_request(headers, ua, method, path, ip, rules)
-        ctx["risk_score"] = risk_score
+        if not is_curl_safe:
+            # --- Deep Scan: Additive Scoring Engine ---
+            risk_score, score_reasons = _score_request(headers, ua, method, path, ip, rules)
+            ctx["risk_score"] = risk_score
 
-        if risk_score >= _THRESHOLDS["BLOCK"]:
-            await self.client.log_block(
-                f"High Risk Score ({risk_score}): {', '.join(score_reasons)}", "high_risk_score", ctx
-            )
-            await _respond_block(send_wrapped, rules, ip, "Risk Assessment")
-            return
-        if risk_score >= _THRESHOLDS["DECOY"]:
-            await self.client.log_block(
-                f"Decoy Score ({risk_score}): {', '.join(score_reasons)}", "decoy", ctx
-            )
-            await _respond_decoy(send_wrapped, rules)
-            return
-        if risk_score >= _THRESHOLDS["CHALLENGE"]:
-            await self.client.log_challenge(
-                f"Challenge Score ({risk_score}): {', '.join(score_reasons)}", "challenge_score", ctx
-            )
-            await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
-            return
-        if risk_score >= _THRESHOLDS["SLOW"]:
-            await self.client.log_challenge(
-                f"Slow Score ({risk_score}): {', '.join(score_reasons)}", "slow", ctx
-            )
-            await asyncio.sleep(2.0)
-            # continues to allow after delay
+            if risk_score >= _THRESHOLDS["BLOCK"]:
+                await self.client.log_block(
+                    f"High Risk Score ({risk_score}): {', '.join(score_reasons)}", "high_risk_score", ctx
+                )
+                await _respond_block(send_wrapped, rules, ip, "Risk Assessment")
+                return
+            if risk_score >= _THRESHOLDS["DECOY"]:
+                await self.client.log_block(
+                    f"Decoy Score ({risk_score}): {', '.join(score_reasons)}", "decoy", ctx
+                )
+                await _respond_decoy(send_wrapped, rules)
+                return
+            if risk_score >= _THRESHOLDS["CHALLENGE"]:
+                await self.client.log_challenge(
+                    f"Challenge Score ({risk_score}): {', '.join(score_reasons)}", "challenge_score", ctx
+                )
+                await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
+                return
+            if risk_score >= _THRESHOLDS["SLOW"]:
+                await self.client.log_challenge(
+                    f"Slow Score ({risk_score}): {', '.join(score_reasons)}", "slow", ctx
+                )
+                await asyncio.sleep(2.0)
+                # continues to allow after delay
 
         await self.client.log_allow("Clean Traffic", None, ctx)
         await self.app(scope, receive, send_wrapped)
