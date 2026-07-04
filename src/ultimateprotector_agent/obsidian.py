@@ -4,7 +4,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tupl
 
 
 class ObsidianInjector:
-    script_id = "aura-obsidian"
+    script_id = "relintio-obsidian"
     max_body_bytes = 2 * 1024 * 1024
 
     def wrap_send(self, send: Callable[[Dict[str, Any]], Awaitable[None]], rules: Mapping[str, Any]):
@@ -100,7 +100,7 @@ def build_client_script(rules: Mapping[str, Any]) -> str:
     if rules.get("guard_devtools"):
         js += "document.onkeydown=function(e){if(e.keyCode==123||(e.ctrlKey&&e.shiftKey&&e.keyCode=='I'.charCodeAt(0))||(e.ctrlKey&&e.shiftKey&&e.keyCode=='J'.charCodeAt(0))||(e.ctrlKey&&e.keyCode=='U'.charCodeAt(0)))return false;};"
     if rules.get("guard_copy"):
-        js += "document.addEventListener('copy',function(e){try{var t=(e.clipboardData||window.clipboardData);if(!t)return;var s=window.getSelection?String(window.getSelection()):'';if(!s)return;t.setData('text/plain',s+'\\n\\n[Protected by Aura]');e.preventDefault();}catch(_e){}});"
+        js += "document.addEventListener('copy',function(e){try{var t=(e.clipboardData||window.clipboardData);if(!t)return;var s=window.getSelection?String(window.getSelection()):'';if(!s)return;t.setData('text/plain',s+'\\n\\n[Protected by Relintio]');e.preventDefault();}catch(_e){}});"
 
     if rules.get("obsidian_text") and mode == "aggressive":
         js += "(function(){function s(n){if(n.nodeType===3){n.nodeValue=n.nodeValue.split('').join('\\u200C');}else if(n.nodeType===1&&n.tagName!=='SCRIPT'&&n.tagName!=='STYLE'){for(var i=0;i<n.childNodes.length;i++){s(n.childNodes[i]);}}}}window.addEventListener('load',function(){try{s(document.body);}catch(_e){}},{once:true});})();"
