@@ -64,6 +64,7 @@ class UltimateProtectorClient:
 
         self._refresh_task: Optional[asyncio.Task] = None
         self._refresh_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task] = set()
 
         self._blocked_ip_set = None
         self._blocked_ip_set_version = None
@@ -88,12 +89,12 @@ class UltimateProtectorClient:
 
     def verify_up_token(self, token: str) -> bool:
         try:
-            decoded = base64.b64decode(token.encode("utf-8"), validate=False).decode("utf-8")
+            decoded = base64.b64decode(token.encode("utf-8"), validate=True).decode("utf-8")
             if "::" not in decoded:
                 return False
             ts_raw, sig = decoded.split("::", 1)
             ts = int(ts_raw)
-            if time.time() - ts > 120:
+            if abs(time.time() - ts) > 120:
                 return False
             raw = f"{ts}|{self.license_key}".encode("utf-8")
             calc = hmac_sha256(self.license_key.encode("utf-8"), raw)
@@ -125,6 +126,7 @@ class UltimateProtectorClient:
         except RuntimeError:
             return
         self._refresh_task = loop.create_task(self.refresh_rules(domain=domain))
+        self._track_task(self._refresh_task)
 
     async def refresh_rules(self, *, domain: str) -> None:
         async with self._refresh_lock:
@@ -367,7 +369,7 @@ class UltimateProtectorClient:
 
         # Fire-and-forget
         try:
-            asyncio.create_task(self._post_log(body))
+            self._track_task(asyncio.create_task(self._post_log(body)))
         except RuntimeError:
             # no running loop
             return
@@ -389,7 +391,10 @@ class UltimateProtectorClient:
         if isinstance(hit, dict) and (now - int(hit.get("t") or 0)) < self.rdns_ttl_seconds:
             return hit.get("h")
 
-        hostname = await asyncio.to_thread(self._dns_reverse, ip)
+        try:
+            hostname = await asyncio.wait_for(asyncio.to_thread(self._dns_reverse, ip), timeout=3.0)
+        except (asyncio.TimeoutError, OSError):
+            hostname = None
         self._rdns_cache[ip] = {**(hit or {}), "t": now, "h": hostname}
 
         if len(self._rdns_cache) > self.rdns_max_entries:
@@ -445,7 +450,10 @@ class UltimateProtectorClient:
         h = (host or "").lower().rstrip(".")
         verified = False
         if h and (h.endswith(".googlebot.com") or h.endswith(".google.com")):
-            ips = await asyncio.to_thread(self._dns_forward_ips, h)
+            try:
+                ips = await asyncio.wait_for(asyncio.to_thread(self._dns_forward_ips, h), timeout=3.0)
+            except (asyncio.TimeoutError, OSError):
+                ips = []
             verified = ip in ips
 
         self._rdns_cache[ip] = {**(hit or {}), "t": now, "h": host, "gv": verified}
@@ -482,7 +490,10 @@ class UltimateProtectorClient:
         if h:
             for s in suffixes:
                 if h.endswith(s):
-                    ips = await asyncio.to_thread(self._dns_forward_ips, h)
+                    try:
+                        ips = await asyncio.wait_for(asyncio.to_thread(self._dns_forward_ips, h), timeout=3.0)
+                    except (asyncio.TimeoutError, OSError):
+                        ips = []
                     verified = ip in ips
                     break
 
@@ -515,6 +526,20 @@ class UltimateProtectorClient:
         # unique
         return sorted(set(ips))
 
+    def _track_task(self, task: asyncio.Task) -> None:
+        self._background_tasks.add(task)
+
+        def complete(done: asyncio.Task) -> None:
+            self._background_tasks.discard(done)
+            if done.cancelled():
+                return
+            try:
+                done.exception()
+            except (asyncio.CancelledError, Exception):
+                return
+
+        task.add_done_callback(complete)
+
 
 class GeoLookupCache:
     """Async in-memory geo lookup cache with TTL (mirrors Node GeoLookupCache)."""
@@ -540,23 +565,32 @@ class GeoLookupCache:
 
         # Deduplicate concurrent lookups
         async with self._lock:
-            if ip in self._pending:
-                return await self._pending[ip]
+            pending = self._pending.get(ip)
+            if pending is None:
+                pending = asyncio.get_running_loop().create_future()
+                self._pending[ip] = pending
+                owns_lookup = True
+            else:
+                owns_lookup = False
 
-            fut: asyncio.Future = asyncio.get_running_loop().create_future()
-            self._pending[ip] = fut
+        if not owns_lookup:
+            return await asyncio.shield(pending)
 
         try:
             country = await self._fetch(ip)
             self._cache[ip] = {"country": country, "ts": now}
             self._evict()
-            fut.set_result(country)
+            if not pending.done():
+                pending.set_result(country)
             return country
         except Exception:
-            fut.set_result("XX")
+            if not pending.done():
+                pending.set_result("XX")
             return "XX"
         finally:
-            self._pending.pop(ip, None)
+            async with self._lock:
+                if self._pending.get(ip) is pending:
+                    self._pending.pop(ip, None)
 
     async def _fetch(self, ip: str) -> str:
         try:

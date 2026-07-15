@@ -16,9 +16,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/relintio/Relintio"
-Repository = "https://github.com/relintio/Relintio"
-Issues = "https://github.com/relintio/Relintio/issues"
+Homepage = "https://relintio.com"
+Repository = "https://github.com/Relintio/relintio-python-agent"
+Issues = "https://github.com/Relintio/relintio-python-agent/issues"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
