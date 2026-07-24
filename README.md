@@ -21,7 +21,7 @@ app = FastAPI()
 app.add_middleware(
     UltimateProtectorMiddleware,
     license_key="UP_LIVE_...",
-    api_url="https://relintio.com/api",
+    api_url="https://api.relintio.com/v1",
 )
 
 ```
@@ -40,7 +40,7 @@ app = wrap_asgi_app(FastAPI())
 
 # env:
 # UP_LICENSE_KEY=UP_LIVE_...
-# UP_API_URL=https://relintio.com/api
+# UP_API_URL=https://api.relintio.com/v1
 ```
 
 ### Optional: sitecustomize bootstrap
@@ -87,8 +87,8 @@ Default: **8 tokens/sec**, burst capacity of **24**. Route-aware multipliers giv
 ## Options
 
 - `license_key` (required)
-- `api_url` (required) e.g. `https://relintio.com/api`
-- `sync_interval_seconds` (default: `60`)
+- `api_url` (required) e.g. `https://api.relintio.com/v1`
+- `sync_interval_seconds` (default: `10`; jitter and failure backoff are automatic)
 - `allow_sample_rate` (default: `0.01`)
 - `only_paths`: list[str] exact (`/checkout`) or prefix (`/product/*`)
 - `except_paths`: list[str]
@@ -96,7 +96,7 @@ Default: **8 tokens/sec**, burst capacity of **24**. Route-aware multipliers giv
 
 ## Geo Enrichment
 
-When CDN geo headers (`CF-IPCountry`, etc.) are absent, the agent calls the platform's `/api/agent/geo-lookup` endpoint.
+When CDN geo headers (`CF-IPCountry`, etc.) are absent, the agent calls the canonical `/v1/agent/geo-lookup` endpoint on `api.relintio.com`.
 The server resolves the country using **local MaxMind GeoLite2 databases** — zero external API calls, zero cost, microsecond latency.
 Results are cached in-memory (24h TTL) to minimize round-trips.
 
@@ -116,7 +116,7 @@ Results are cached in-memory (24h TTL) to minimize round-trips.
 
 ### 0.3.0
 
-- **Geo enrichment architecture hardened** — The server-side `/api/agent/geo-lookup` endpoint now performs local MaxMind GeoLite2 lookups instead of proxying to `ipinfo.io`. Agent behaviour is unchanged; the improvement is server-side.
+- **Geo enrichment architecture hardened** — The canonical `/v1/agent/geo-lookup` endpoint now performs local MaxMind GeoLite2 lookups instead of proxying to `ipinfo.io`. Agent behaviour is unchanged; the improvement is server-side.
 
 ### 0.2.0
 
@@ -127,3 +127,12 @@ Results are cached in-memory (24h TTL) to minimize round-trips.
 ### 0.1.1
 
 - Initial stable release with AES-256-CBC encrypted rules sync.
+
+## Dashboard Deployment Workflow
+
+1. Open **Dashboard → Deployment**, select **Python**, and choose FastAPI, Starlette, or ASGI.
+2. Download the recommended package and register the middleware immediately after creating the ASGI application.
+3. Restart the server, then open one public route handled by the middleware.
+4. Enter that exact URL or public IP endpoint in Relintio and select **Verify target**.
+
+The agent reports runtime kind `python` and its version on synchronization and heartbeat requests. Configuration revisions are received automatically.

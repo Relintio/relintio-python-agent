@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import base64
 import hashlib
 import hmac as _hmac
@@ -58,6 +59,8 @@ class UltimateProtectorClient:
         self.status = "empty"  # empty|success|expired
         self.synced_at = 0
         self.rules: Optional[Dict[str, Any]] = None
+        self._next_sync_at = 0
+        self._sync_failures = 0
 
         safe = hashlib.sha256(self.license_key.encode("utf-8")).hexdigest()[:16]
         self.cache_path = os.path.join(temp_dir(), f"up_rules_{safe}.json")
@@ -107,7 +110,7 @@ class UltimateProtectorClient:
             self._load_from_disk()
 
         now = int(time.time())
-        stale = (now - int(self.synced_at or 0)) > self.sync_interval_seconds
+        stale = now >= self._next_sync_at
 
         if self.rules is None and self.status != "expired":
             await self.refresh_rules(domain=domain)
@@ -150,6 +153,7 @@ class UltimateProtectorClient:
                     r = await client.post(self.api_url + "/agent/verify", json=payload, headers=headers)
                     data = r.json()
             except Exception:
+                self._schedule_next_sync(failed=True)
                 return  # fail-open
 
             now = int(time.time())
@@ -159,6 +163,7 @@ class UltimateProtectorClient:
                 self.rules = None
                 self.synced_at = now
                 self._save_to_disk()
+                self._schedule_next_sync(failed=False)
                 return
 
             # Outdated agent: fail-open, stop protecting.
@@ -167,6 +172,7 @@ class UltimateProtectorClient:
                 self.rules = None
                 self.synced_at = now
                 self._save_to_disk()
+                self._schedule_next_sync(failed=False)
                 return
 
             # Quota exceeded: fail-open, stop protecting temporarily.
@@ -175,6 +181,7 @@ class UltimateProtectorClient:
                 self.rules = None
                 self.synced_at = now
                 self._save_to_disk()
+                self._schedule_next_sync(failed=False)
                 return
 
             if isinstance(data, dict) and data.get("status") == "success":
@@ -202,6 +209,7 @@ class UltimateProtectorClient:
                         self.rules = merged
                         self.synced_at = now
                         self._save_to_disk()
+                        self._schedule_next_sync(failed=False)
                         return
 
                 # success but empty payload (domain blocked/revoked)
@@ -210,7 +218,16 @@ class UltimateProtectorClient:
                     self.rules = None
                     self.synced_at = now
                     self._save_to_disk()
+                    self._schedule_next_sync(failed=False)
                     return
+
+            self._schedule_next_sync(failed=True)
+
+    def _schedule_next_sync(self, *, failed: bool) -> None:
+        self._sync_failures = min(self._sync_failures + 1, 5) if failed else 0
+        base = min(300, self.sync_interval_seconds * (2 ** self._sync_failures)) if failed else self.sync_interval_seconds
+        delay = max(8, round(base * random.uniform(0.8, 1.2)))
+        self._next_sync_at = int(time.time()) + delay
 
     def _decrypt_rules_payload(self, b64: str) -> Optional[Dict[str, Any]]:
         try:

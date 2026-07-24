@@ -33,7 +33,7 @@ def config_from_env(prefix: str = "UP_") -> Dict[str, Any]:
     }
 
     if os.getenv(prefix + "SYNC_INTERVAL_SECONDS"):
-        cfg["sync_interval_seconds"] = int(os.getenv(prefix + "SYNC_INTERVAL_SECONDS") or "60")
+        cfg["sync_interval_seconds"] = int(os.getenv(prefix + "SYNC_INTERVAL_SECONDS") or "10")
     if os.getenv(prefix + "ALLOW_SAMPLE_RATE"):
         cfg["allow_sample_rate"] = float(os.getenv(prefix + "ALLOW_SAMPLE_RATE") or "0.01")
 

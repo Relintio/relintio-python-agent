@@ -216,7 +216,7 @@ class UltimateProtectorMiddleware:
         *,
         license_key: str,
         api_url: str,
-        sync_interval_seconds: int = 60,
+        sync_interval_seconds: int = 10,
         allow_sample_rate: float = 0.01,
         only_paths: Optional[List[str]] = None,
         except_paths: Optional[List[str]] = None,
@@ -267,6 +267,7 @@ class UltimateProtectorMiddleware:
                     "license_key": self.license_key,
                     "domain": domain,
                     "agent_version": UltimateProtectorClient.agent_version,
+                    "agent_kind": UltimateProtectorClient.agent_kind,
                     "timestamp": int(time.time()),
                 })
         except Exception:
@@ -488,7 +489,7 @@ class UltimateProtectorMiddleware:
             in_list = country in block_geo
             if (is_whitelist and not in_list) or ((not is_whitelist) and in_list):
                 await self.client.log_block("Geo Firewall", "geo_soft", ctx)
-                await _respond_soft_block(send_wrapped, rules, ip, "Geo Firewall")
+                await _respond_geo_block(send_wrapped, str(headers.get("host") or "this service"), str(scope.get("path") or "/"))
                 return
 
         # L2.5 CIDR infrastructure blocking
@@ -753,14 +754,12 @@ async def _send_redirect(send: Callable[[Dict[str, Any]], Awaitable[None]], stat
 
 
 async def _respond_challenge(send: Callable[[Dict[str, Any]], Awaitable[None]], scope: Mapping[str, Any], headers: Mapping[str, str], license_key: str, api_url: str):
-    base_url = api_url
-    if base_url.lower().endswith("/api"):
-        base_url = base_url[:-4]
     current_url = _absolute_url(scope, headers, str(scope.get("path") or "/"))
-    from urllib.parse import urlencode
+    from urllib.parse import urlencode, urlsplit, urlunsplit
 
     # Preferred flow: opaque token (prevents license_key leak in URLs/logs)
     token = None
+    challenge_url = None
     try:
         import httpx
 
@@ -775,11 +774,23 @@ async def _respond_challenge(send: Callable[[Dict[str, Any]], Awaitable[None]], 
                     t = data.get("token")
                     if isinstance(t, str) and len(t) > 20:
                         token = t
+                        value = data.get("challenge_url")
+                        if isinstance(value, str) and value.startswith(("https://", "http://")):
+                            challenge_url = value
     except Exception:
         token = None
 
     if token:
-        location = base_url + "/security-check?" + urlencode({"token": token})
+        if challenge_url:
+            location = challenge_url
+        else:
+            parsed = urlsplit(api_url)
+            host = parsed.hostname or ""
+            if host.lower().startswith("api."):
+                host = host[4:]
+            netloc = host + ((":" + str(parsed.port)) if parsed.port else "")
+            base_url = urlunsplit((parsed.scheme, netloc, "", "", "")).rstrip("/")
+            location = base_url + "/security-check?" + urlencode({"token": token})
         await _send_redirect(send, 302, location)
         return
 
@@ -810,6 +821,38 @@ async def _respond_soft_block(send: Callable[[Dict[str, Any]], Awaitable[None]],
         return
 
     await _send_html(send, 403, _branded_block_html(ip, reason))
+
+
+async def _respond_geo_block(send: Callable[[Dict[str, Any]], Awaitable[None]], host: str, path: str):
+    """Render a geo-only policy notice without implying malicious activity."""
+    import html
+
+    reference = "RL-" + os.urandom(8).hex().upper()
+    safe_host = html.escape(host)
+    safe_path = html.escape(path)
+    document = (
+        '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="robots" content="noindex,nofollow,noarchive"><title>Access unavailable</title>'
+        '<style>*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:#f7f7f5;color:#151515}body{font-family:Arial,Helvetica,sans-serif;border-top:3px solid #f0b90b}.wrap{width:min(920px,calc(100% - 48px));margin:0 auto;padding:64px 0 80px}.brand{display:flex;align-items:center;gap:10px;margin-bottom:72px;font-size:12px;font-weight:800;letter-spacing:.14em}.mark{display:grid;place-items:center;width:26px;height:26px;background:#f0b90b;color:#151515;font-size:13px;font-weight:900}.eyebrow{margin:0 0 18px;color:#777;font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}h1{max-width:680px;margin:0;font-size:clamp(38px,6vw,68px);line-height:1.02;letter-spacing:-.045em;font-weight:700}.lead{max-width:620px;margin:28px 0 0;color:#555;font-size:16px;line-height:1.7}.details{max-width:720px;margin-top:56px;padding-top:20px;border-top:1px solid #d8d8d3;font-family:SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px;line-height:1.8;color:#676767}.row{display:grid;grid-template-columns:100px minmax(0,1fr);gap:16px}.value{color:#202020;overflow-wrap:anywhere}.foot{margin-top:64px;color:#8a8a86;font-size:12px;line-height:1.6}.foot strong{color:#3a3a38}@media(max-width:600px){.wrap{width:min(100% - 32px,920px);padding-top:38px}.brand{margin-bottom:52px}.details{margin-top:42px}.row{grid-template-columns:1fr;gap:2px;margin-bottom:10px}}</style></head>'
+        '<body><main class="wrap"><div class="brand"><span class="mark">R</span><span>RELINTIO</span></div>'
+        '<p class="eyebrow">Regional access policy</p><h1>Access is unavailable from your region.</h1>'
+        '<p class="lead">The owner of this service has limited where it can be accessed. Your request was not classified as malicious, and no permanent block was created.</p>'
+        f'<div class="details"><div class="row"><span>Service</span><span class="value">{safe_host}</span></div>'
+        f'<div class="row"><span>Request</span><span class="value">{safe_path}</span></div>'
+        f'<div class="row"><span>Reference</span><span class="value">{reference}</span></div></div>'
+        '<p class="foot">If you believe this restriction is unintended, contact the service owner and include the reference above.<br><strong>Policy enforcement by Relintio.</strong></p>'
+        '</main></body></html>'
+    )
+    await send({
+        "type": "http.response.start",
+        "status": 403,
+        "headers": [
+            (b"content-type", b"text/html; charset=utf-8"),
+            (b"cache-control", b"no-store, private"),
+            (b"x-robots-tag", b"noindex, nofollow, noarchive"),
+        ],
+    })
+    await send({"type": "http.response.body", "body": document.encode("utf-8"), "more_body": False})
 
 
 def _branded_block_html(ip: str, reason: str) -> str:
