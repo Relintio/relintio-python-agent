@@ -34,8 +34,10 @@ def config_from_env(prefix: str = "UP_") -> Dict[str, Any]:
 
     if os.getenv(prefix + "SYNC_INTERVAL_SECONDS"):
         cfg["sync_interval_seconds"] = int(os.getenv(prefix + "SYNC_INTERVAL_SECONDS") or "10")
-    if os.getenv(prefix + "ALLOW_SAMPLE_RATE"):
-        cfg["allow_sample_rate"] = float(os.getenv(prefix + "ALLOW_SAMPLE_RATE") or "0.01")
+    # UP_ALLOW_SAMPLE_RATE is deliberately not read any more. The platform
+    # multiplies every reported ALLOW back up by one fixed constant, so a
+    # per-install rate produced a meter that was wrong by whatever factor the
+    # install chose. See client.ALLOW_SAMPLE_RATE.
 
     only_paths = _parse_list(os.getenv(prefix + "ONLY_PATHS"))
     except_paths = _parse_list(os.getenv(prefix + "EXCEPT_PATHS"))

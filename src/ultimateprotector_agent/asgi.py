@@ -7,7 +7,8 @@ import threading
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from .client import GeoLookupCache, UltimateProtectorClient
+from .passport import clamp_ttl, mint_passport, verify_passport
+from .client import ALLOW_SAMPLE_RATE, GeoLookupCache, UltimateProtectorClient, signed_json_request
 from .obsidian import ObsidianInjector
 from .utils import (
     cidr_match,
@@ -217,7 +218,6 @@ class UltimateProtectorMiddleware:
         license_key: str,
         api_url: str,
         sync_interval_seconds: int = 10,
-        allow_sample_rate: float = 0.01,
         only_paths: Optional[List[str]] = None,
         except_paths: Optional[List[str]] = None,
         only_regex: Optional[str] = None,
@@ -226,7 +226,8 @@ class UltimateProtectorMiddleware:
         self.license_key = str(license_key)
         self.api_url = str(api_url).rstrip("/")
         self.sync_interval_seconds = max(10, int(sync_interval_seconds))
-        self.allow_sample_rate = max(0.0, min(1.0, float(allow_sample_rate)))
+        # Fixed, not a setting: see client.ALLOW_SAMPLE_RATE.
+        self.allow_sample_rate = ALLOW_SAMPLE_RATE
 
         self.only_paths = [str(x) for x in only_paths] if only_paths else None
         self.except_paths = [str(x) for x in except_paths] if except_paths else None
@@ -236,7 +237,6 @@ class UltimateProtectorMiddleware:
             license_key=self.license_key,
             api_url=self.api_url,
             sync_interval_seconds=self.sync_interval_seconds,
-            allow_sample_rate=self.allow_sample_rate,
         )
 
         self.obsidian = ObsidianInjector()
@@ -247,7 +247,6 @@ class UltimateProtectorMiddleware:
         )
 
         self.passport_cookie_name = "relintio_passport"
-        self.passport_cookie_value = hashlib.sha256(("verified" + self.license_key).encode("utf-8")).hexdigest()
 
         # Heartbeat: background-threaded ping every 5 minutes (non-blocking)
         self._heartbeat_interval = 300  # 5 minutes
@@ -262,14 +261,16 @@ class UltimateProtectorMiddleware:
         """
         try:
             import httpx as _httpx
+
+            content, headers = signed_json_request({
+                "license_key": self.license_key,
+                "domain": domain,
+                "agent_version": UltimateProtectorClient.agent_version,
+                "agent_kind": UltimateProtectorClient.agent_kind,
+                "timestamp": int(time.time()),
+            }, self.license_key)
             with _httpx.Client(timeout=2.0) as client:
-                client.post(self.api_url + "/agent/heartbeat", json={
-                    "license_key": self.license_key,
-                    "domain": domain,
-                    "agent_version": UltimateProtectorClient.agent_version,
-                    "agent_kind": UltimateProtectorClient.agent_kind,
-                    "timestamp": int(time.time()),
-                })
+                client.post(self.api_url + "/agent/heartbeat", content=content, headers=headers)
         except Exception:
             pass
 
@@ -313,15 +314,22 @@ class UltimateProtectorMiddleware:
         # up_token exchange (challenge success)
         up_token = query.get("up_token")
         if up_token:
-            if not self.client.verify_up_token(up_token):
+            user_agent = headers.get("user-agent", "")
+            accept_language = headers.get("accept-language", "")
+
+            payload = verify_passport(up_token, self.license_key, user_agent, accept_language)
+            if payload is None:
+                # The only way to hold a valid token is to have just passed the
+                # challenge, so an invalid one is a block.
                 await _send_text(send, 403, "Invalid Token")
                 return
 
+            ttl = clamp_ttl(payload.get("ttl"))
             secure = _is_secure(scope, headers)
             set_cookie = _build_cookie(
                 name=self.passport_cookie_name,
-                value=self.passport_cookie_value,
-                max_age=604800,
+                value=mint_passport(ttl, self.license_key, user_agent, accept_language),
+                max_age=ttl,
                 secure=secure,
             )
 
@@ -329,9 +337,12 @@ class UltimateProtectorMiddleware:
             return
 
         cookies = parse_cookie_header(headers.get("cookie", ""))
-        if (
-            cookies.get(self.passport_cookie_name) == self.passport_cookie_value
-            or cookies.get("up_passport") == self.passport_cookie_value
+        presented = cookies.get(self.passport_cookie_name, "")
+        if presented and verify_passport(
+            presented,
+            self.license_key,
+            headers.get("user-agent", ""),
+            headers.get("accept-language", ""),
         ):
             ip = normalize_ip(_client_ip_from_scope(scope))
             ua = headers.get("user-agent", "")
@@ -546,8 +557,11 @@ class UltimateProtectorMiddleware:
                     for d in proxy_domains:
                         if isinstance(d, str) and d and d.lower() in hn:
                             await self.client.log_challenge("Challenge", "challenge", ctx)
-                            await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
-                            return
+                            if await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url):
+                                return
+                            # The licence's own `allow` fallback: no challenge
+                            # was asked for, so this visitor carries on.
+                            break
 
                 banned_isps = rules.get("banned_isps")
                 if isinstance(banned_isps, list):
@@ -572,8 +586,8 @@ class UltimateProtectorMiddleware:
         if isinstance(banned_ref, list) and banned_ref:
             if method == "POST" and not ref and not origin:
                 await self.client.log_challenge("Challenge", "challenge", ctx)
-                await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
-                return
+                if await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url):
+                    return
 
             if ref:
                 # protocol mismatch detection (https site with http referrer)
@@ -609,8 +623,8 @@ class UltimateProtectorMiddleware:
                     return
                 elif waf_result["action"] == "challenge":
                     await self.client.log_challenge(f"Custom WAF: {waf_result['type']}", "custom_waf", ctx)
-                    await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
-                    return
+                    if await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url):
+                        return
                 elif waf_result["action"] == "log":
                     await self.client.log_allow(f"Custom WAF (log-only): {waf_result['type']}", "custom_waf_log", ctx)
 
@@ -635,8 +649,8 @@ class UltimateProtectorMiddleware:
                 await self.client.log_challenge(
                     f"Challenge Score ({risk_score}): {', '.join(score_reasons)}", "challenge_score", ctx
                 )
-                await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url)
-                return
+                if await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url):
+                    return
             if risk_score >= _THRESHOLDS["SLOW"]:
                 await self.client.log_challenge(
                     f"Slow Score ({risk_score}): {', '.join(score_reasons)}", "slow", ctx
@@ -753,50 +767,102 @@ async def _send_redirect(send: Callable[[Dict[str, Any]], Awaitable[None]], stat
     })
 
 
-async def _respond_challenge(send: Callable[[Dict[str, Any]], Awaitable[None]], scope: Mapping[str, Any], headers: Mapping[str, str], license_key: str, api_url: str):
-    current_url = _absolute_url(scope, headers, str(scope.get("path") or "/"))
+async def _start_challenge(license_key: str, api_url: str, return_url: str) -> Tuple[str, Optional[str]]:
+    """Ask the control plane to start a challenge.
+
+    Three outcomes, not two. Returns one of:
+
+      ("redirect", location)          — a token came back.
+      ("disabled", "allow"|"block")   — a policy answer carrying its fallback.
+      ("unavailable", None)           — the call failed, or answered with
+                                        something there is nothing to do with.
+
+    Reading only the token collapses the first two, and a customer who switched
+    the challenge off is then blocked by the agent anyway.
+    """
     from urllib.parse import urlencode, urlsplit, urlunsplit
 
-    # Preferred flow: opaque token (prevents license_key leak in URLs/logs)
-    token = None
-    challenge_url = None
     try:
         import httpx
 
+        # Signed like the ingest calls: an unsigned init would be rejected and
+        # turn every challenge into a hard 403.
+        content, signed_headers = signed_json_request(
+            {"license_key": license_key, "return_url": return_url}, license_key
+        )
         async with httpx.AsyncClient(timeout=2.0) as client:
-            r = await client.post(api_url.rstrip("/") + "/agent/challenge/init", json={
-                "license_key": license_key,
-                "return_url": current_url,
-            })
-            if r.status_code >= 200 and r.status_code < 300:
-                data = r.json()
-                if isinstance(data, dict):
-                    t = data.get("token")
-                    if isinstance(t, str) and len(t) > 20:
-                        token = t
-                        value = data.get("challenge_url")
-                        if isinstance(value, str) and value.startswith(("https://", "http://")):
-                            challenge_url = value
-    except Exception:
-        token = None
+            r = await client.post(
+                api_url.rstrip("/") + "/agent/challenge/init", content=content, headers=signed_headers
+            )
+            if not (200 <= r.status_code < 300):
+                return "unavailable", None
 
-    if token:
-        if challenge_url:
-            location = challenge_url
-        else:
+            data = r.json()
+            if not isinstance(data, dict):
+                return "unavailable", None
+
+            # The licence has the challenge turned off, or the plan does not
+            # include it. That is a policy answer rather than an outage, which
+            # is why it arrives as a 200, and it carries what to do instead.
+            # `allow` is the only value that clears it, so a fallback that is
+            # missing or that this agent cannot read blocks — the platform's
+            # own default.
+            if data.get("status") == "challenge_disabled":
+                return "disabled", "allow" if data.get("fallback") == "allow" else "block"
+
+            # An absolute URL from the control plane wins, and is read before
+            # the token: a response may legitimately carry one without the other.
+            value = data.get("challenge_url")
+            if isinstance(value, str) and value.startswith(("https://", "http://")):
+                return "redirect", value
+
+            token = data.get("token")
+            if not isinstance(token, str) or len(token) <= 20:
+                return "unavailable", None
+
+            # Opaque token rather than the licence key, which must not reach a
+            # URL or an access log.
             parsed = urlsplit(api_url)
             host = parsed.hostname or ""
             if host.lower().startswith("api."):
                 host = host[4:]
             netloc = host + ((":" + str(parsed.port)) if parsed.port else "")
             base_url = urlunsplit((parsed.scheme, netloc, "", "", "")).rstrip("/")
-            location = base_url + "/security-check?" + urlencode({"token": token})
-        await _send_redirect(send, 302, location)
-        return
 
-    # Fallback: serve block page instead of leaking license_key in URL
-    ip = "0.0.0.0"
-    await _send_html(send, 403, _branded_block_html(ip, "Verification Required"))
+            return "redirect", base_url + "/security-check?" + urlencode({"token": token})
+    except Exception:
+        return "unavailable", None
+
+
+async def _respond_challenge(send: Callable[[Dict[str, Any]], Awaitable[None]], scope: Mapping[str, Any], headers: Mapping[str, str], license_key: str, api_url: str) -> bool:
+    """Answer a visitor the engine decided to challenge.
+
+    Returns True when the visitor has been answered and the caller must stop,
+    and False only on the licence's own `allow` fallback — the one case where a
+    visitor in the challenge band carries on down the pipeline. Every caller
+    branches on this, so returning False without meaning it drops the request.
+    """
+    current_url = _absolute_url(scope, headers, str(scope.get("path") or "/"))
+
+    kind, detail = await _start_challenge(license_key, api_url, current_url)
+
+    if kind == "redirect":
+        await _send_redirect(send, 302, str(detail))
+        return True
+
+    if kind == "disabled":
+        if detail == "allow":
+            return False
+
+        await _send_html(send, 403, _branded_block_html("0.0.0.0", "Challenge Disabled"))
+        return True
+
+    # No challenge was issued, so nothing was passed. The traffic that reaches
+    # here is by definition traffic the engine already judged suspicious enough
+    # to challenge, and an unreachable token service must not be the way in.
+    # The block page also keeps the licence key out of the URL.
+    await _send_html(send, 403, _branded_block_html("0.0.0.0", "Verification Required"))
+    return True
 
 
 async def _respond_decoy(send: Callable[[Dict[str, Any]], Awaitable[None]], rules: Mapping[str, Any]):

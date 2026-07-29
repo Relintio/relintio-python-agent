@@ -17,8 +17,43 @@ from typing import Any, Dict, List, Mapping, Optional
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from .passport import signing_headers
 from .utils import normalize_ip
 
+
+def signed_json_request(payload: Mapping[str, Any], license_key: str) -> tuple[str, Dict[str, str]]:
+    """Serialise a body once and return it alongside the headers that sign it.
+
+    Returning both from a single call is the whole point: the server hashes the
+    bytes it receives, so anything that re-encodes the payload between signing
+    and sending invalidates the signature. In particular the result must be
+    passed to httpx as ``content=``; handing the original mapping to ``json=``
+    lets httpx serialise it a second time, and its separator and ``ensure_ascii``
+    choices differ from ours, so a body carrying a non-ASCII user agent would be
+    transmitted in a form the signature does not cover.
+    """
+    body = json.dumps(payload, separators=(",", ":"))
+    headers = {"Content-Type": "application/json"}
+    headers.update(signing_headers(body, license_key))
+
+    return body, headers
+
+
+#: Fraction of allowed requests reported to the platform.
+#:
+#: Must match ``UsageMeterService::ALLOW_SAMPLE_RATE`` on the platform, and
+#: ``AgentPayloadService::LOG_ALLOW_SAMPLE_RATE`` in the compiled engine. All
+#: three feed one meter: the platform multiplies a reported ALLOW back up by
+#: this rate to estimate real traffic, and that correction is only valid if
+#: every agent samples at the same rate.
+#:
+#: It is deliberately not configurable. This used to be an ``allow_sample_rate``
+#: keyword and a ``UP_ALLOW_SAMPLE_RATE`` environment variable, and an install
+#: that set either to anything else reported a number the platform then
+#: multiplied by the wrong constant. Blocks, challenges, decoys and slows are
+#: never sampled — they are the security record and the platform counts them at
+#: face value.
+ALLOW_SAMPLE_RATE = 0.01
 
 INTEL_KEYS = [
     "banned_isps",
@@ -49,12 +84,12 @@ class UltimateProtectorClient:
         license_key: str,
         api_url: str,
         sync_interval_seconds: int,
-        allow_sample_rate: float,
     ) -> None:
         self.license_key = str(license_key)
         self.api_url = str(api_url).rstrip("/")
         self.sync_interval_seconds = max(10, int(sync_interval_seconds))
-        self.allow_sample_rate = max(0.0, min(1.0, float(allow_sample_rate)))
+        # Fixed, not a parameter: see ALLOW_SAMPLE_RATE.
+        self.allow_sample_rate = ALLOW_SAMPLE_RATE
 
         self.status = "empty"  # empty|success|expired
         self.synced_at = 0
@@ -148,9 +183,10 @@ class UltimateProtectorClient:
             }
 
             try:
-                headers = {"X-Agent-Version": self.agent_version}
+                body, headers = signed_json_request(payload, self.license_key)
+                headers["X-Agent-Version"] = self.agent_version
                 async with httpx.AsyncClient(timeout=5.0) as client:
-                    r = await client.post(self.api_url + "/agent/verify", json=payload, headers=headers)
+                    r = await client.post(self.api_url + "/agent/verify", content=body, headers=headers)
                     data = r.json()
             except Exception:
                 self._schedule_next_sync(failed=True)
@@ -158,25 +194,19 @@ class UltimateProtectorClient:
 
             now = int(time.time())
 
-            if isinstance(data, dict) and data.get("status") == "expired":
-                self.status = "expired"
-                self.rules = None
-                self.synced_at = now
-                self._save_to_disk()
-                self._schedule_next_sync(failed=False)
-                return
-
-            # Outdated agent: fail-open, stop protecting.
-            if isinstance(data, dict) and data.get("status") == "outdated":
-                self.status = "expired"
-                self.rules = None
-                self.synced_at = now
-                self._save_to_disk()
-                self._schedule_next_sync(failed=False)
-                return
-
-            # Quota exceeded: fail-open, stop protecting temporarily.
-            if isinstance(data, dict) and data.get("status") == "quota_exceeded":
+            # The two licence states that stand the agent down, and the full
+            # list of them. ``quota_exceeded`` used to be a third: an account
+            # 20% over its allowance had its ruleset dropped and written away as
+            # empty, so the site stopped being protected — and stayed that way
+            # across a restart, because the empty state was on disk. Overage is
+            # a billing event; the platform no longer emits this status, and an
+            # old deployment that still does now falls through to the tail of
+            # this method, which keeps the last good policy.
+            #
+            # Nothing may be added here without the same question being asked of
+            # it. An unrecognised status is a control plane this agent does not
+            # understand, and the answer to that is never to stop protecting.
+            if isinstance(data, dict) and data.get("status") in ("expired", "outdated"):
                 self.status = "expired"
                 self.rules = None
                 self.synced_at = now
@@ -221,6 +251,12 @@ class UltimateProtectorClient:
                     self._schedule_next_sync(failed=False)
                     return
 
+            # Everything else — an unknown status, an empty body, a success
+            # whose payload would not decrypt — is treated as a failed sync:
+            # back off and try again. ``self.rules`` is untouched and nothing is
+            # written to disk, so the agent keeps enforcing the last policy it
+            # successfully decoded. A response this agent cannot read is not
+            # permission to stop protecting.
             self._schedule_next_sync(failed=True)
 
     def _schedule_next_sync(self, *, failed: bool) -> None:
@@ -350,21 +386,29 @@ class UltimateProtectorClient:
         await self._log("ALLOW", reason, reason_code, ctx)
 
     async def log_block(self, reason: str, reason_code: Optional[str], ctx: Mapping[str, Any]) -> None:
-        await self._log("BLOCK", reason, reason_code, ctx, force=True)
+        await self._log("BLOCK", reason, reason_code, ctx)
 
     async def log_challenge(self, reason: str, reason_code: Optional[str], ctx: Mapping[str, Any]) -> None:
         await self._log("CHALLENGE", reason, reason_code, ctx)
 
-    async def _log(self, action: str, reason: str, reason_code: Optional[str], ctx: Mapping[str, Any], *, force: bool = False) -> None:
+    async def _log(self, action: str, reason: str, reason_code: Optional[str], ctx: Mapping[str, Any]) -> None:
+        """Report one decision.
+
+        ALLOW is sampled at :data:`ALLOW_SAMPLE_RATE`; BLOCK, CHALLENGE, DECOY
+        and SLOW are reported in full — they are the security record, and the
+        platform counts them at face value.
+
+        There is no ``force`` escape hatch any more. It existed so a block could
+        skip the sampling gate, which the gate never applied to; what it also
+        did was let an ALLOW past it, and one caller doing that puts a hundredfold
+        error into the customer's meter.
+        """
         ip = normalize_ip(ctx.get("ip"))
         if not ip:
             return
 
-        if action == "ALLOW" and (not force):
-            if self.allow_sample_rate <= 0.0:
-                return
-            if random.random() > self.allow_sample_rate:
-                return
+        if action == "ALLOW" and random.random() > ALLOW_SAMPLE_RATE:
+            return
 
         body: Dict[str, Any] = {
             "license_key": self.license_key,
@@ -393,8 +437,12 @@ class UltimateProtectorClient:
 
     async def _post_log(self, body: Dict[str, Any]) -> None:
         try:
+            # This call is fire-and-forget and the response is never inspected,
+            # so an unsigned request would be rejected by the ingest endpoint
+            # without anything here noticing telemetry had stopped arriving.
+            content, headers = signed_json_request(body, self.license_key)
             async with httpx.AsyncClient(timeout=2.0) as client:
-                await client.post(self.api_url + "/agent/log", json=body)
+                await client.post(self.api_url + "/agent/log", content=content, headers=headers)
         except Exception:
             return
 
@@ -611,10 +659,14 @@ class GeoLookupCache:
 
     async def _fetch(self, ip: str) -> str:
         try:
+            content, headers = signed_json_request(
+                {"license_key": self.license_key, "ip": ip}, self.license_key
+            )
             async with httpx.AsyncClient(timeout=3.0) as client:
                 r = await client.post(
                     self.api_url + "/agent/geo-lookup",
-                    json={"license_key": self.license_key, "ip": ip},
+                    content=content,
+                    headers=headers,
                 )
                 data = r.json()
                 if isinstance(data, dict) and isinstance(data.get("country"), str) and len(data["country"]) == 2:
