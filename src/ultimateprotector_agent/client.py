@@ -18,7 +18,7 @@ import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .passport import signing_headers
-from .utils import normalize_ip
+from .utils import build_cidr_index, cidr_index_match, normalize_ip
 
 
 def signed_json_request(payload: Mapping[str, Any], license_key: str) -> tuple[str, Dict[str, str]]:
@@ -41,19 +41,78 @@ def signed_json_request(payload: Mapping[str, Any], license_key: str) -> tuple[s
 
 #: Fraction of allowed requests reported to the platform.
 #:
-#: Must match ``UsageMeterService::ALLOW_SAMPLE_RATE`` on the platform, and
-#: ``AgentPayloadService::LOG_ALLOW_SAMPLE_RATE`` in the compiled engine. All
-#: three feed one meter: the platform multiplies a reported ALLOW back up by
-#: this rate to estimate real traffic, and that correction is only valid if
-#: every agent samples at the same rate.
+#: Must match the platform's allow-sample rate and the rate the compiled engine
+#: uses. All three feed one meter: the platform multiplies a reported ALLOW back
+#: up by this rate to estimate real traffic, and that correction is only valid
+#: if every agent samples at the same rate.
 #:
-#: It is deliberately not configurable. This used to be an ``allow_sample_rate``
-#: keyword and a ``UP_ALLOW_SAMPLE_RATE`` environment variable, and an install
-#: that set either to anything else reported a number the platform then
-#: multiplied by the wrong constant. Blocks, challenges, decoys and slows are
-#: never sampled — they are the security record and the platform counts them at
-#: face value.
+#: It is deliberately not configurable. The ``allow_sample_rate`` keyword and
+#: the ``UP_ALLOW_SAMPLE_RATE`` environment variable are deprecated and no
+#: longer have an effect: an install setting either reports a number the
+#: platform then multiplies by the wrong constant. Blocks, challenges, decoys
+#: and slows are never sampled: they are the security record and the platform
+#: counts them at face value.
 ALLOW_SAMPLE_RATE = 0.01
+
+#: What counts as a static asset when deciding whether a decision is reported.
+#:
+#: Every runtime carries this same list and the SDK metering contract test holds
+#: them to it, because the answer to "what does one page view cost" must not
+#: depend on which install path the customer picked. It did: the runtimes
+#: disagreed about clean subresources, so the same site on the same plan burned
+#: its allowance at wildly different rates for no reason a customer could see.
+#:
+#: This is deliberately its own list rather than a reuse of
+#: :func:`ultimateprotector_agent.utils.is_static_request`, which decides
+#: enforcement questions such as whether an rDNS lookup is worth the latency.
+#: That one carries archive formats this contract does not, and editing either
+#: to match the other would change what the agent enforces.
+STATIC_ASSET_EXTENSIONS = (
+    "css",
+    "js",
+    "mjs",
+    "cjs",
+    "map",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "svg",
+    "ico",
+    "bmp",
+    "webp",
+    "avif",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "eot",
+    "mp4",
+    "webm",
+    "ogg",
+    "mp3",
+    "wav",
+    "pdf",
+)
+
+#: Built once at import, because the match below sits on the path of every
+#: decision this agent makes and the answer never changes.
+_STATIC_ASSET_SUFFIXES = tuple(f".{extension}" for extension in STATIC_ASSET_EXTENSIONS)
+
+
+def is_static_asset_path(path: str) -> bool:
+    """Whether a request path is a static asset.
+
+    A case-insensitive suffix match against the path with the query string
+    stripped, so ``/app.css?v=3`` is an asset. Only the end of the path counts,
+    which is what keeps ``/logo.png/../admin`` out: it does not end in an
+    extension, and a path that reaches the application behind this agent is a
+    decision worth reporting however it is dressed up.
+    """
+    clean = (path or "").split("?", 1)[0].lower()
+
+    return clean.endswith(_STATIC_ASSET_SUFFIXES)
+
 
 INTEL_KEYS = [
     "banned_isps",
@@ -67,12 +126,33 @@ INTEL_KEYS = [
     "scanner_keywords",
     "honeypot_headers",
     "blocked_cidrs",
+    # The published crawler and provider ranges travel under the same gate as
+    # every other shared feed here, so a sync that changes nothing answers null
+    # and the sets already held stay in force.
+    "crawler_ranges",
+    "provider_ranges",
+    # Addresses the platform's own resolver has refuted a crawler claim for.
+    # Same grammar and same gate, so this reader grows nothing new.
+    "crawler_spoofers",
 ]
+
+#: The published range contract this agent implements.
+#:
+#: The two sets travel with the ruleset and answer the two questions that used
+#: to cost a reverse DNS lookup on the request path: whether a client is really
+#: the crawler it claims to be, and whether a visitor is arriving from a VPN, a
+#: proxy or a datacentre. A policy written to a contract this agent does not
+#: implement is ignored, which leaves both layers exactly where they were. See
+#: ``contracts/policy-ranges-v1.json``.
+RANGES_CONTRACT = 1
+
+#: The three published sets, in the order the crawler question reads them.
+_PUBLISHED_RANGE_KEYS = ("crawler_ranges", "provider_ranges", "crawler_spoofers")
 
 
 class UltimateProtectorClient:
     agent_kind = "python"
-    agent_version = "0.9.6"
+    agent_version = "0.12.0"
     protocol_version = 1
     capabilities = ["enforce:block", "enforce:challenge", "telemetry:v1", "obsidian"]
 
@@ -106,6 +186,19 @@ class UltimateProtectorClient:
 
         self._blocked_ip_set = None
         self._blocked_ip_set_version = None
+
+        # Blocked ranges, prepared once per ruleset rather than walked per
+        # request. Keyed on the list object the ruleset arrived with, which is
+        # true whatever the platform does with version fields: a list this
+        # process has already indexed is the same object it indexed.
+        self._cidr_index = None
+        self._cidr_index_source = None
+
+        # The published crawler and provider ranges, indexed on the same terms
+        # as the blocked ranges above. They are what takes a blocking reverse
+        # DNS lookup off the request path for a crawler and for the shield.
+        self._published_range_index: Dict[str, Any] = {k: None for k in _PUBLISHED_RANGE_KEYS}
+        self._published_range_source: Dict[str, Any] = {k: None for k in _PUBLISHED_RANGE_KEYS}
 
         # Server-side cache invalidation version
         self._rules_version = 0
@@ -227,6 +320,10 @@ class UltimateProtectorClient:
                             # Purge signal — accept payload as-is, drop old intel.
                             self._blocked_ip_set = None
                             self._blocked_ip_set_version = None
+                            self._cidr_index = None
+                            self._cidr_index_source = None
+                            self._published_range_index = {k: None for k in _PUBLISHED_RANGE_KEYS}
+                            self._published_range_source = {k: None for k in _PUBLISHED_RANGE_KEYS}
                         elif isinstance(self.rules, dict):
                             for k in INTEL_KEYS:
                                 if k in merged and merged.get(k) is None:
@@ -372,6 +469,104 @@ class UltimateProtectorClient:
             self._blocked_ip_set_version = ver
         return ip in self._blocked_ip_set
 
+    def in_blocked_cidr(self, rules: Mapping[str, Any], ip: str) -> bool:
+        source = rules.get("blocked_cidrs")
+        if self._cidr_index_source is not source:
+            self._cidr_index_source = source
+            self._cidr_index = build_cidr_index(source) if source else None
+        return cidr_index_match(self._cidr_index, ip)
+
+    # ------------------------------------------------------------------
+    #  The published address range sets.
+    #
+    #  Two questions used to need a resolver on the request path: is this
+    #  visitor really the crawler it says it is, and is it arriving from a VPN,
+    #  a proxy or a datacentre. Neither needs DNS. Verified crawlers publish the
+    #  addresses they crawl from and infrastructure providers publish the
+    #  prefixes they announce, both are range membership, and this client
+    #  already answers range membership in constant time for the shared
+    #  blocklist. See ``contracts/policy-ranges-v1.json``.
+    #
+    #  Named the way the rest of the fleet names them rather than left private,
+    #  because these three predicates are the shared vocabulary every other
+    #  runtime exposes, and the cross-runtime parity suite drives them by name.
+    #  Having them unnamed here is part of what let this runtime drift.
+    # ------------------------------------------------------------------
+
+    def ranges_usable(self, rules: Mapping[str, Any]) -> bool:
+        """Whether a HIT against the published sets is still worth trusting.
+
+        The long horizon, because a hit says an address is inside a prefix an
+        operator publishes and operators withdraw prefixes a handful of times a
+        year. It is bounded rather than unbounded because an address an operator
+        has given up would otherwise go on authenticating whoever gets it next.
+
+        A timestamp in the future is age zero rather than suspect: a clock
+        behind the platform's is not a stale set, and refusing to trust one on
+        that basis would switch two layers off for a reason that has nothing to
+        do with the data.
+
+        ``ranges_miss_max_age`` travels beside ``ranges_max_age`` and is not read
+        here. It bounds how long an ABSENCE is worth reporting to a platform
+        that can check it with a resolver, and the contract has the runtimes
+        that own a resolver report nothing at all. This one does, so the miss
+        horizon gates nothing on this wire.
+        """
+        try:
+            contract = int(rules.get("ranges_contract") or RANGES_CONTRACT)
+            fetched_at = int(rules.get("ranges_fetched_at") or 0)
+            max_age = int(rules.get("ranges_max_age") or 0)
+        except (TypeError, ValueError):
+            return False
+
+        if contract != RANGES_CONTRACT or fetched_at <= 0 or max_age <= 0:
+            return False
+
+        return max(0, int(time.time()) - fetched_at) <= max_age
+
+    def _in_published_range(self, rules: Mapping[str, Any], which: str, ip: str) -> bool:
+        """Whether an address is inside one of the published sets.
+
+        A HIT IS EVIDENCE AND A MISS IS SILENCE, which is why every caller reads
+        this as a positive only. An address in none of the published ranges is
+        not thereby proved to be nobody: the copy in hand can be a day behind
+        the publisher, and a range added last week would otherwise turn a real
+        crawler into a refusal the customer cannot see.
+
+        Indexed once per ruleset, keyed on the list object the ruleset arrived
+        with for the same reason the blocked ranges are.
+        """
+        if not self.ranges_usable(rules):
+            return False
+
+        source = rules.get(which)
+        if not isinstance(source, list):
+            source = None
+
+        if self._published_range_source.get(which) is not source:
+            self._published_range_source[which] = source
+            self._published_range_index[which] = build_cidr_index(source) if source else None
+
+        return cidr_index_match(self._published_range_index.get(which), ip)
+
+    def published_crawler(self, rules: Mapping[str, Any], ip: str) -> bool:
+        """Whether an address is inside a published crawler range."""
+        return self._in_published_range(rules, "crawler_ranges", ip)
+
+    def published_provider(self, rules: Mapping[str, Any], ip: str) -> bool:
+        """Whether an address is inside a published hosting, proxy or VPN range."""
+        return self._in_published_range(rules, "provider_ranges", ip)
+
+    def confirmed_spoofer(self, rules: Mapping[str, Any], ip: str) -> bool:
+        """Whether the platform's own resolver refuted this address's claim.
+
+        Still reverse DNS, and still forward-confirmed; the only difference is
+        who performed it and when. This client has a resolver of its own and its
+        own completed answer wins over this one, which is what
+        :meth:`is_safe_seo_crawler` reads first.
+        """
+        return self._in_published_range(rules, "crawler_spoofers", ip)
+
     async def log_allow_verified_human(self, *, ip: str, ua: str, method: str, host: str, path: str, country: str) -> None:
         await self.log_allow("Verified Human", None, {
             "ip": ip,
@@ -405,6 +600,17 @@ class UltimateProtectorClient:
         """
         ip = normalize_ip(ctx.get("ip"))
         if not ip:
+            return
+
+        # An asset that came back clean is not a security event, and it is the
+        # largest single item on the bill if it is counted as one. A page view
+        # is one document and thirty to sixty subresources, so reporting the
+        # clean ones makes the same site cost around forty times as much, and
+        # not one of those forty is a decision a customer would pay to have
+        # made. An asset that was blocked, challenged, decoyed or slowed still
+        # reports in full: that one is a decision, and it is the evidence a rule
+        # fired.
+        if action == "ALLOW" and is_static_asset_path(str(ctx.get("path") or "")):
             return
 
         if action == "ALLOW" and random.random() > ALLOW_SAMPLE_RATE:
@@ -470,9 +676,47 @@ class UltimateProtectorClient:
 
         return hostname
 
-    async def is_safe_seo_crawler(self, *, ua: str, ip: str) -> bool:
+    def _cached_verification(self, ip: str, key: str) -> Optional[bool]:
+        """A forward-confirmed reverse DNS answer this client already reached.
+
+        Split out of the two verifiers below so that the crawler question can
+        read it before it reads anything published. It is the same cache and the
+        same lifetime; only the moment it is consulted moved.
+        """
+        entry = self._rdns_cache.get(normalize_ip(ip) or "")
+        if not isinstance(entry, dict) or key not in entry:
+            return None
+
+        if (int(time.time()) - int(entry.get("t") or 0)) >= self.rdns_ttl_seconds:
+            return None
+
+        return bool(entry.get(key))
+
+    async def is_safe_seo_crawler(self, *, ua: str, ip: str, rules: Optional[Mapping[str, Any]] = None) -> bool:
+        """Whether this visitor is the crawler its user agent claims to be.
+
+        THE ORDER IS THE POINT. A completed forward-confirmed reverse DNS answer
+        wins wherever this client already holds one, because it is live,
+        per-address and cannot be produced without control of the operator's own
+        DNS, while a published list is a snapshot that can be a day old. That is
+        also what keeps this change from moving a verdict: every answer this
+        client reached by resolving is still the answer it gives.
+
+        Where it holds none, the published sets answer, and answering from them
+        is what takes the lookup off the request path rather than merely
+        shortening it: an address inside a published range must not cost a DNS
+        round trip at all, and the common case is exactly that address. The
+        resolver is still there behind them and still decides for everything the
+        published sets do not cover.
+
+        The sets are consulted only for a client wearing a crawler's name. A
+        published range is evidence about a claim rather than a general
+        allowlist, and reading it as one would turn an operator's shared range
+        into a way past every layer below for anything else inside it.
+        """
         ua_l = (ua or "").lower()
-        if any(t in ua_l for t in [
+
+        google = any(t in ua_l for t in [
             "googlebot",
             "adsbot-google",
             "mediapartners-google",
@@ -480,10 +724,9 @@ class UltimateProtectorClient:
             "googleother",
             "google-extended",
             "apis-google",
-        ]):
-            return await self._is_verified_google_ip(ip)
+        ])
 
-        if not any(t in ua_l for t in [
+        other = not google and any(t in ua_l for t in [
             "bingbot", "msnbot",
             "yandex",
             "baiduspider",
@@ -496,10 +739,30 @@ class UltimateProtectorClient:
             "petalbot",
             "bytespider",
             "slurp",
-        ]):
+        ])
+
+        if not google and not other:
             return False
 
-        return await self._is_verified_seo_ip(ip)
+        settled = self._cached_verification(ip, "gv" if google else "sv")
+        if settled is not None:
+            return settled
+
+        if rules is not None:
+            normalised = normalize_ip(ip)
+
+            # The operator's own publication is read before the refutation list,
+            # so an address in both is the operator's. A spoofer hit is not a
+            # second kind of evidence: it is this same forward-confirmed lookup,
+            # performed by the half of the arrangement that had no request
+            # waiting on it.
+            if normalised and self.published_crawler(rules, normalised):
+                return True
+
+            if normalised and self.confirmed_spoofer(rules, normalised):
+                return False
+
+        return await (self._is_verified_google_ip(ip) if google else self._is_verified_seo_ip(ip))
 
     async def _is_verified_google_ip(self, ip: str) -> bool:
         ip = normalize_ip(ip)

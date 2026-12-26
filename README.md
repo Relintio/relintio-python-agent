@@ -102,9 +102,9 @@ The Python bundle from **Dashboard → Deployment → Python** ships a `sitecust
 
 Environment lists are comma- or newline-separated, and the `UP_` prefix is configurable via `config_from_env(prefix=...)`.
 
-**Clean traffic is sampled at 1%, and that is not configurable.** `ALLOW_SAMPLE_RATE` in `ultimateprotector_agent.client` is fixed at `0.01`, matching `UsageMeterService::ALLOW_SAMPLE_RATE` on the platform and `AgentPayloadService::LOG_ALLOW_SAMPLE_RATE` in the compiled engine. The platform multiplies a reported allow back up by that rate to estimate real traffic, so an install choosing its own rate reports a number the platform then corrects by the wrong constant — silently, on that customer's bill. The `allow_sample_rate` keyword and the `UP_ALLOW_SAMPLE_RATE` environment variable are gone for that reason. Blocks, challenges, decoys and slows are never sampled: they are the security record and are counted at face value.
+**Clean traffic is sampled, and that is not configurable.** `ALLOW_SAMPLE_RATE` in `ultimateprotector_agent.client` must match the platform's allow-sample rate. The platform multiplies a reported allow back up by that rate to estimate real traffic, so an install choosing its own rate reports a number the platform then corrects by the wrong constant, on that customer's bill. The `allow_sample_rate` keyword and the `UP_ALLOW_SAMPLE_RATE` environment variable are deprecated for that reason. Blocks, challenges, decoys and slows are never sampled: they are the security record and are counted at face value.
 
-Everything else — rules, blocklists, allowlists, geo policy, custom WAF rules — lives in the dashboard and arrives through the sync described below. Nothing about detection is configured here. The scoring weights and tier thresholds below are compiled into the agent and are not configurable from either side.
+Everything else — rules, blocklists, allowlists, geo policy, custom WAF rules — lives in the dashboard and arrives through the sync described below. Nothing about detection is configured here. The tier thresholds and the rate limiter's shape arrive with the policy, set by the licence's `sensitivity`; the scoring weights below are the agent's own and are not configurable from either side.
 
 ## What happens on a request
 
@@ -115,42 +115,46 @@ In order, and the order is the point:
 3. **Passport.** A valid `relintio_passport` cookie short-circuits to allow, verified locally with no network call.
 4. **Policy.** Rules are fetched from `/agent/verify`, AES-256-CBC encrypted under a key derived from the licence key and authenticated with HMAC before decryption. They are cached in memory, and on disk beside an HMAC sidecar — a cache whose MAC does not verify is deleted and re-fetched rather than trusted, because shared hosting means the file is not yours alone.
 5. **Server-side exclusions.** `bypass_paths` and `curl_safety_paths` from the policy, then TLS fingerprint checks, the IP allowlist, and SEO safety.
-6. **Intelligence.** Global blocklist, geo firewall, blocked CIDRs, honeypot headers, scanner user agents and bot regexes, VPN and proxy heuristics over reverse DNS, referrer checks, then your custom WAF rules.
+6. **Intelligence.** Global blocklist, geo firewall, blocked CIDRs, honeypot headers, scanner user agents and bot regexes, the VPN and proxy shield, referrer checks, then your custom WAF rules.
 7. **Deep scan.** The additive score below, and the tier it lands in.
-8. **Allow**, reported at the sample rate — one in a hundred.
+8. **Allow**, reported at the sample rate.
+
+**The two questions that used to need DNS are answered from published files first.** Whether a visitor is really the crawler its user agent claims to be, and whether it is arriving from a VPN, a proxy or a datacentre, are both range membership: verified crawlers publish the addresses they crawl from and infrastructure providers publish the prefixes they announce. The platform fetches those files daily and ships them with the policy, and this agent probes an index it built when the policy arrived. An address a published set covers never reaches a resolver at all, which is the point: this is a blocking DNS round trip removed from the request rather than shortened.
+
+Reverse DNS is still there behind them and still decides. A forward-confirmed answer this agent has already reached wins over a published set, because it is live and per-address where a published list is a snapshot that can be a day old, and anything the sets do not cover is resolved exactly as before. A published set past its freshness horizon is not read at all and both layers fall back to what they always did. A hit is evidence and an absence is silence: nothing is ever refused because a set was missing, stale, or did not list an address.
 
 Refresh happens in the background on a jittered interval — `sync_interval_seconds` multiplied by 0.8–1.2 — and backs off exponentially to five minutes after repeated failures, so a control plane recovering from an outage is not re-hammered by every agent at once.
 
 ## Risk scoring
 
-Signals are independent and additive, capped at 100:
+Signals are independent and additive, and the total is capped:
 
-| Signal | Points | Why |
-| --- | --- | --- |
-| Empty User-Agent | +50 | No browser omits it. |
-| User-Agent under 10 characters | +25 | Too short to be a real one. |
-| Scanner keyword in User-Agent | +40 | Matched against the keyword list from policy. |
-| Rate burst | +35 | Token bucket exhausted. |
-| No `Accept-Language` | +20 | Every browser sends one. |
-| Missing or `*/*` `Accept` | +15 | Generic client. |
-| `POST` without `Referer` | +15 | Form submission from nowhere. |
-| `Connection: close` | +10 | Not how browsers behave. |
+| Signal | Why |
+| --- | --- |
+| Empty User-Agent | No browser omits it. |
+| Implausibly short User-Agent | Too short to be a real one. |
+| Scanner keyword in User-Agent | Matched against the keyword list from policy. |
+| Rate burst | Token bucket exhausted. |
+| No `Accept-Language` | Every browser sends one. |
+| Missing or unspecific `Accept` | Generic client. |
+| `POST` without `Referer` | Form submission from nowhere. |
+| `Connection: close` | Not how browsers behave. |
 
-| Tier | Score | What happens |
-| --- | --- | --- |
-| Allow | 0–39 | The request proceeds. |
-| Slow | 40–59 | Two-second `asyncio.sleep`, then proceeds. |
-| Challenge | 60–74 | Redirect to the hosted challenge. |
-| Decoy | 75–84 | A maintenance page, served `200`. |
-| Block | 85–100 | The configured block response. |
+| Tier | What happens |
+| --- | --- |
+| Allow | The request proceeds. |
+| Slow | Two-second `asyncio.sleep`, then proceeds. |
+| Challenge | Redirect to the hosted challenge. |
+| Decoy | A maintenance page, served `200`. |
+| Block | The configured block response. |
 
-The rate limiter is a per-IP token bucket: 8 tokens per second, burst 24, with route multipliers that widen it for `/assets/` and tighten it for `/login`, `/auth` and `/wp-admin`. Buckets idle for two minutes are evicted every five.
+The rate limiter is a per-IP token bucket refilled continuously, with per-route multipliers that widen it for bulk static-asset paths and tighten it for authentication and admin routes. Buckets idle for two minutes are evicted every five.
 
 Deep scan is skipped for paths the policy marks curl-safe, so an API a customer calls with `curl` is not blocked for looking like `curl`.
 
 ## Passport v2 and request signing
 
-Both mechanisms are specified in `contracts/agent-protocol-v2.md`, and this SDK is checked against the shared vectors in `contracts/passport-v2-vectors.json`. Neither needs the network at verification time, because the edge has to keep deciding when the control plane is unreachable.
+Both mechanisms are specified in the platform's agent protocol contract, and this SDK is checked against the shared passport conformance vectors. Neither needs the network at verification time, because the edge has to keep deciding when the control plane is unreachable.
 
 A **passport** is `v2.<payload>.<signature>` — HMAC-SHA256 over the encoded payload bytes, keyed on the licence key. It expires on its own, and it is bound to the visitor's raw `User-Agent` and `Accept-Language` headers, so a stolen cookie is worth nothing on another client. The binding uses the uncapped header values: the agent truncates the user agent to 1024 characters for logging, and using that truncated value here would make this agent disagree with the challenge server and lock out every visitor with a long user agent. The IP is deliberately not part of the binding, because the challenge and the protected site routinely observe different client addresses. The cookie is `HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS, with its lifetime clamped to between 5 minutes and 7 days.
 
@@ -165,7 +169,7 @@ body, headers = signed_json_request({"license_key": "UP_LIVE_...", "ip": "203.0.
 
 Returning both from one call is the whole design. The server hashes the bytes it receives, so anything that re-encodes the payload after signing produces a signature it cannot reproduce — and `httpx`'s separators and `ensure_ascii` differ from ours, so a body carrying a non-ASCII user agent would go out in a form the signature does not cover. Serialise once, hash those bytes, send those bytes. A new endpoint added around this helper rather than through it will not degrade gracefully; it will take a `401` and go quiet.
 
-Signatures are rejected outside ±300 seconds, so keep the server's clock in step with NTP.
+Signatures carry a timestamp the server checks against its own clock, so keep the server's clock in step with NTP.
 
 ## Challenge disabled
 
@@ -183,7 +187,7 @@ Do not confuse this with a failed call. `challenge_disabled` is a policy answer 
 
 **An answer of expired or outdated does not.** Both put the agent into its `expired` state, and in that state it stops evaluating and serves a `503` notice page that reloads every six seconds — for every visitor, until the licence is restored. That is protection ending loudly rather than silently, but it is a hard failure and worth knowing before you deploy.
 
-Those two are the whole list. Going over an allowance is no longer one of them: `quota_exceeded` used to be a third state that dropped the ruleset and stood the agent down over a billing number, and it is gone from the platform. Overage warns and bills. Anything else the control plane can answer with — an unknown status, an empty body, a payload that will not decrypt — is a failed sync: the last good policy stays in force and the agent retries with backoff.
+Those two are the whole list. Going over an allowance warns and bills, and never withdraws protection. Anything else the control plane can answer with, whether an unknown status, an empty body or a payload that will not decrypt, is a failed sync: the last good policy stays in force and the agent retries with backoff.
 
 **A challenge that cannot be initialised becomes a block.** `/agent/challenge/init` is signed like everything else; if it fails, the agent serves the block page rather than putting the licence key in a redirect URL where it would land in access logs and referrer headers. No challenge was issued, so nothing was passed, and the score that sent this visitor here still stands — the whole fleet agrees on this, and an unreachable token service is not the way in. See *Challenge disabled* above for the case where the customer turned the challenge off on purpose, which is not this one.
 
@@ -197,7 +201,9 @@ Those two are the whole list. Going over an allowance is no longer one of them: 
 
 ## Reported version
 
-The distribution is `0.9.8`; the agent reports `0.9.6` as `agent_version` and in `X-Agent-Version`, which is what the dashboard displays. The two drifted and the reported value is the one that matters when someone asks you which version is deployed.
+The agent sends its version as `agent_version` on every call and in the `X-Agent-Version` header, and that is what the dashboard displays. It is the same number `pyproject.toml` publishes to PyPI, so the version you installed and the version the dashboard shows are one number rather than two.
+
+They were two once. The distribution moved and the reported value stayed where it was, which made the question "which version is that install running" unanswerable from either end: pip said one thing, the dashboard said another, and neither was wrong about what it could see. A test in the platform repository now holds the constant and the manifest together, so they cannot part again without something failing.
 
 ## Import paths
 

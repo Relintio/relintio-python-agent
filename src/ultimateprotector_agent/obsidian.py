@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
+
+# A camouflage token has to be a usable CSS class name and nothing else.
+_TOKEN_SHAPE = re.compile(r"\A[A-Za-z][A-Za-z0-9_-]{0,31}\Z")
 
 
 class ObsidianInjector:
@@ -91,6 +96,32 @@ class ObsidianInjector:
         return body + injection
 
 
+def camouflage_tokens(rules: Mapping[str, Any]) -> Optional[str]:
+    """This licence's camouflage class names, as a JavaScript array literal.
+
+    They arrive in the synced policy rather than being fixed here, because they
+    only make a scraper's selectors unreliable for as long as the scraper cannot
+    recognise them, and this package is public. Returns None when the policy
+    carries none, and None means the layer does not run.
+
+    Each token is checked against a conservative character set before it reaches
+    a script tag, so a malformed policy cannot put anything but a class name
+    into the page.
+    """
+    block = rules.get("enforcement") if isinstance(rules, Mapping) else None
+    tokens = block.get("camouflage_tokens") if isinstance(block, Mapping) else None
+
+    if not isinstance(tokens, list):
+        return None
+
+    safe = [
+        token for token in tokens
+        if isinstance(token, str) and _TOKEN_SHAPE.match(token)
+    ]
+
+    return json.dumps(safe) if safe else None
+
+
 def build_client_script(rules: Mapping[str, Any]) -> str:
     mode = "aggressive" if rules.get("obsidian_mode") == "aggressive" else "compat"
 
@@ -105,11 +136,15 @@ def build_client_script(rules: Mapping[str, Any]) -> str:
     if rules.get("obsidian_text") and mode == "aggressive":
         js += "(function(){function s(n){if(n.nodeType===3){n.nodeValue=n.nodeValue.split('').join('\\u200C');}else if(n.nodeType===1&&n.tagName!=='SCRIPT'&&n.tagName!=='STYLE'){for(var i=0;i<n.childNodes.length;i++){s(n.childNodes[i]);}}}}window.addEventListener('load',function(){try{s(document.body);}catch(_e){}},{once:true});})();"
 
-    if rules.get("obsidian_css"):
+    # Without tokens there is nothing to spray, so the layer is left out rather
+    # than run with names taken from a package anyone can read.
+    tokens = camouflage_tokens(rules)
+
+    if rules.get("obsidian_css") and tokens:
         if mode == "aggressive":
-            js += "(function(){function run(){try{var n=['ax-99','bz-22','c-al'];var all=document.querySelectorAll('*');for(var j=0;j<all.length;j++){all[j].classList.add(n[Math.floor(Math.random()*n.length)]);}}catch(_e){}}window.addEventListener('load',function(){setTimeout(run,50);},{once:true});})();"
+            js += "(function(){function run(){try{var n=" + tokens + ";var all=document.querySelectorAll('*');for(var j=0;j<all.length;j++){all[j].classList.add(n[Math.floor(Math.random()*n.length)]);}}catch(_e){}}window.addEventListener('load',function(){setTimeout(run,50);},{once:true});})();"
         else:
-            js += "(function(){function run(){try{var roots=['#app','#__next','[data-reactroot]'];for(var i=0;i<roots.length;i++){if(document.querySelector(roots[i]))return;}var n=['ax-99','bz-22','c-al'];var all=document.querySelectorAll('*');for(var j=0;j<all.length;j++){all[j].classList.add(n[Math.floor(Math.random()*n.length)]);}}catch(_e){}}if('requestIdleCallback' in window){requestIdleCallback(run,{timeout:1200});}else{window.addEventListener('load',function(){setTimeout(run,250);});}})();"
+            js += "(function(){function run(){try{var roots=['#app','#__next','[data-reactroot]'];for(var i=0;i<roots.length;i++){if(document.querySelector(roots[i]))return;}var n=" + tokens + ";var all=document.querySelectorAll('*');for(var j=0;j<all.length;j++){all[j].classList.add(n[Math.floor(Math.random()*n.length)]);}}catch(_e){}}if('requestIdleCallback' in window){requestIdleCallback(run,{timeout:1200});}else{window.addEventListener('load',function(){setTimeout(run,250);});}})();"
 
     if not js:
         return ""

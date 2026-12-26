@@ -125,11 +125,93 @@ def should_protect_request(*, path: str, only_paths: Optional[List[str]], except
     return True
 
 
+def reads_as_address(text: object) -> bool:
+    """Whether text may be read as an address literal at all.
+
+    A zone index (``fe80::1%eth0``) names an interface on one host. It cannot
+    mean in a policy list compiled centrally and enforced everywhere what its
+    author expected, and this library reads one on both sides of a range without
+    complaint, so the refusal has to be stated here. Dropping the zone instead
+    would widen the entry from one address on one link to that address on every
+    link the agent can see, which is the opposite of what was written down.
+
+    Nothing here trims, for the same reason nothing here repairs: an address is
+    read exactly as written on both sides of a range, and whatever a stray space
+    in a forwarded header needs belongs where the address is resolved.
+    """
+    return isinstance(text, str) and "%" not in text
+
+
 def cidr_match(ip: str, cidr: str) -> bool:
+    # A range carries a prefix. Without one this library reads a bare address as
+    # a full-width network, so ``203.0.113.42`` in a range list blocked that
+    # address here and held nothing in every other runtime on the fleet.
+    if not reads_as_address(ip) or not reads_as_address(cidr) or "/" not in cidr:
+        return False
+
     try:
         return ipaddress.ip_address(ip) in ipaddress.ip_network(cidr, strict=False)
     except Exception:
         return False
+
+
+# Blocked ranges, prepared once instead of walked on every request.
+#
+# Containment cannot be answered by one hash probe the way equality can, but
+# every range sharing an address family and a prefix length covers the same
+# number of addresses, so shifting the subject down by its host bits and probing
+# for the result answers that whole group at once. What is left is one probe per
+# distinct prefix length, which is bounded by the width of an address and does
+# not grow with the number of ranges.
+#
+# Parsing is the larger saving. The comparison this replaces built an
+# ip_network object for every entry on every request.
+#
+# An entry that will not parse is dropped here rather than per request. It could
+# not match before either: the comparison it fed raised, and that was answered
+# as a non-match.
+
+CidrIndex = Dict[int, Dict[int, set]]
+
+
+def build_cidr_index(cidrs: object) -> CidrIndex:
+    index: CidrIndex = {4: {}, 6: {}}
+
+    if not isinstance(cidrs, list):
+        return index
+
+    for entry in cidrs:
+        if not reads_as_address(entry) or not entry or "/" not in entry:
+            continue
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except Exception:
+            continue
+
+        host_bits = network.max_prefixlen - network.prefixlen
+        index[network.version].setdefault(host_bits, set()).add(
+            int(network.network_address) >> host_bits
+        )
+
+    return index
+
+
+def cidr_index_match(index: Optional[CidrIndex], ip: str) -> bool:
+    if not index or not reads_as_address(ip):
+        return False
+
+    try:
+        address = ipaddress.ip_address(ip)
+    except Exception:
+        return False
+
+    groups = index.get(address.version)
+    if not groups:
+        return False
+
+    value = int(address)
+
+    return any(value >> host_bits in bases for host_bits, bases in groups.items())
 
 
 def compile_php_like_regex(raw: str) -> Optional[re.Pattern]:

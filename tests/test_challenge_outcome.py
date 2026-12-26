@@ -164,12 +164,25 @@ def test_a_response_with_neither_a_policy_nor_a_token_blocks(monkeypatch):
 # leaves the request with no response at all — worse than the block it replaced.
 
 
+# A ladder that puts the request below into the challenge band and nowhere
+# else. The rungs are the control plane's to send, so a test that wants a
+# particular band has to state the policy that produces it rather than assume
+# one. These numbers are invented for this test and are deliberately not the
+# ones the fleet runs: a fixture naming the real ladder would put it back into a
+# published package.
+_CHALLENGE_BAND_POLICY = {
+    "enforcement": {
+        "thresholds": {"ALLOW": 0, "SLOW": 11, "CHALLENGE": 22, "DECOY": 91, "BLOCK": 92},
+    }
+}
+
+
 def _drive(monkeypatch, ip):
     """Run one request the engine scores into the challenge band all the way
     through the middleware, and report what the visitor got.
 
-    A UA under ten characters (25), no `Accept-Language` (20) and a generic
-    `Accept` (15) is 60 — the bottom of the CHALLENGE band and below DECOY, so
+    A UA under ten characters, no `Accept-Language` and a generic `Accept` add
+    up to a score that clears CHALLENGE and not DECOY under the policy above, so
     the challenge outcome is the only thing that decides this request.
     """
     reached = []
@@ -179,10 +192,10 @@ def _drive(monkeypatch, ip):
 
     middleware = UltimateProtectorMiddleware(app, license_key=KEY, api_url=API_URL)
 
-    async def no_rules(domain):
-        return {}
+    async def challenge_band_policy(domain):
+        return _CHALLENGE_BAND_POLICY
 
-    monkeypatch.setattr(middleware.client, "get_rules", no_rules)
+    monkeypatch.setattr(middleware.client, "get_rules", challenge_band_policy)
 
     sent = []
 

@@ -20,22 +20,19 @@ from .utils import (
     parse_cookie_header,
     should_protect_request,
 )
-import re as _re
 
 ASGIApp = Callable[[Dict[str, Any], Callable[[], Awaitable[Dict[str, Any]]], Callable[[Dict[str, Any]], Awaitable[None]]], Awaitable[None]]
 
-# --- Additive scoring thresholds (ported from OG engine) ---
-_THRESHOLDS = {"ALLOW": 0, "SLOW": 40, "CHALLENGE": 60, "DECOY": 75, "BLOCK": 85}
-_RL_RATE_PER_SEC = 8
-_RL_BURST = 24
-_RL_ROUTE_MULTIPLIERS = [
-    (_re.compile(r"^/login", _re.IGNORECASE), 0.4),
-    (_re.compile(r"^/auth", _re.IGNORECASE), 0.4),
-    (_re.compile(r"^/api/", _re.IGNORECASE), 0.7),
-    (_re.compile(r"^/assets/", _re.IGNORECASE), 2.0),
-    (_re.compile(r"^/wp-login", _re.IGNORECASE), 0.4),
-    (_re.compile(r"^/wp-admin", _re.IGNORECASE), 0.5),
-]
+# The numbers this agent enforces with arrive in the policy.
+#
+# The rungs a score has to clear, what each signal adds to that score, the token
+# bucket's refill and ceiling, its per-route multipliers and the camouflage
+# tokens are delivered under `enforcement` in the ruleset the agent syncs, and
+# none of them is held here. They are values on the control plane's side of the
+# line, and this package is public.
+#
+# `_enforcement_block` is the only reader. What happens when a policy does not
+# carry them is written there.
 _DECOY_HTML = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Scheduled Maintenance</title><style>body{background:#0a0a0a;color:#aaa;font-family:system-ui;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0}.box{text-align:center;max-width:480px}h1{font-size:1.5rem;color:#fff;margin:0 0 1rem}p{color:#666;font-size:.875rem}</style></head><body><div class="box"><h1>Scheduled Maintenance</h1><p>We are currently performing scheduled maintenance. Please try again later.</p><p style="color:#444;font-size:.75rem;margin-top:2rem">ETA: ~15 minutes</p></div></body></html>'
 
 # Per-IP token-bucket state (module-level dict)
@@ -43,25 +40,117 @@ _rl_buckets: Dict[str, Dict[str, float]] = {}
 _rl_last_evict: float = 0.0
 
 
-def _route_multiplier(path: str) -> float:
-    for rx, m in _RL_ROUTE_MULTIPLIERS:
-        if rx.search(path):
-            return m
+def _enforcement_block(rules: Optional[Mapping[str, Any]], section: str) -> Any:
+    """One section of the enforcement block of the synced policy.
+
+    Returns None when the policy does not carry it, and every caller treats None
+    as "this layer has nothing to enforce with" rather than substituting a value
+    of its own. The agent syncs before it enforces and the control plane sends
+    the block, so the None case is a cold process or an install pointed at a
+    control plane that predates the field.
+
+    Standing aside is the same posture the agent already takes when it holds no
+    ruleset at all: it allows, and the layers that do have something to work
+    with still run. A built-in default would be a second opinion about a
+    customer's policy, applied without their having chosen it.
+    """
+    if not isinstance(rules, Mapping):
+        return None
+
+    block = rules.get("enforcement")
+    if not isinstance(block, Mapping):
+        return None
+
+    value = block.get(section)
+
+    return None if value in (None, [], {}) else value
+
+
+def _score_thresholds(rules: Optional[Mapping[str, Any]]) -> Optional[Dict[str, float]]:
+    """The ladder a score climbs, or None when the policy carries none."""
+    tiers = _enforcement_block(rules, "thresholds")
+    if not isinstance(tiers, Mapping):
+        return None
+
+    resolved: Dict[str, float] = {}
+    for tier in ("SLOW", "CHALLENGE", "DECOY", "BLOCK"):
+        value = tiers.get(tier)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return None
+        resolved[tier] = float(value)
+
+    return resolved
+
+
+def _signal_scorer(rules: Optional[Mapping[str, Any]], tally: Dict[str, Any]) -> Callable[[str], None]:
+    """A scorer bound to one policy's weight table.
+
+    Returns a function that takes a reason code and, if the policy priced it,
+    adds that price and records the code. A code the policy carries no weight
+    for is neither scored nor recorded: a reason in an event log that
+    contributed nothing reads as if the signal mattered, and the first thing
+    anyone does with a reason code is ask what it cost.
+
+    Because the lookup is by name, the control plane can retire a signal by
+    dropping its entry and introduce one by adding an entry only the agents with
+    a detector for it will ever ask about. Neither needs a coordinated release
+    across the fleet.
+    """
+    weights = _enforcement_block(rules, "signal_weights")
+
+    def award(reason: str) -> None:
+        if not isinstance(weights, Mapping):
+            return
+
+        weight = weights.get(reason)
+        if not isinstance(weight, (int, float)) or isinstance(weight, bool):
+            return
+
+        tally["score"] += weight
+        tally["reasons"].append(reason)
+
+    return award
+
+
+def _route_multiplier(path: str, routes: Iterable[Any]) -> float:
+    """The rate-limit multiplier for a route, from the policy's list.
+
+    First prefix wins, so the order the control plane sent them in is the order
+    they are tried in. Prefixes are compared rather than matched as expressions:
+    a pattern from the network is not something this agent hands to the regex
+    engine.
+    """
+    lower = path.lower()
+
+    for route in routes:
+        if not isinstance(route, Mapping):
+            continue
+        prefix = str(route.get("prefix") or "").lower()
+        if prefix and lower.startswith(prefix):
+            try:
+                return float(route.get("multiplier", 1.0))
+            except (TypeError, ValueError):
+                return 1.0
+
     return 1.0
 
 
-def _consume_token(ip: str, mult: float) -> bool:
-    """Returns True if rate exceeded."""
+def _consume_token(ip: str, mult: float, rate: float, burst: float) -> bool:
+    """Returns True if rate exceeded.
+
+    `rate` and `burst` are the policy's refill and ceiling for this licence,
+    scaled by the route's multiplier by the caller.
+    """
     global _rl_last_evict
     now = time.monotonic()
     bucket = _rl_buckets.get(ip)
     if bucket is None:
-        bucket = {"ts": now, "tokens": float(_RL_BURST)}
+        bucket = {"ts": now, "tokens": burst}
         _rl_buckets[ip] = bucket
 
     elapsed = now - bucket["ts"]
-    added = elapsed * _RL_RATE_PER_SEC * mult
-    bucket["tokens"] = min(_RL_BURST * mult, bucket["tokens"] + added)
+    added = elapsed * rate * mult
+    bucket["tokens"] = min(burst * mult, bucket["tokens"] + added)
     bucket["ts"] = now
 
     if bucket["tokens"] >= 1:
@@ -82,43 +171,54 @@ def _consume_token(ip: str, mult: float) -> bool:
 
 def _score_request(headers: Dict[str, str], ua: str, method: str, path: str, ip: str, rules: Optional[Dict[str, Any]] = None) -> tuple:
     """Returns (score: int, reasons: list[str])."""
-    score = 0
-    reasons: list = []
+    tally: Dict[str, Any] = {"score": 0, "reasons": []}
 
-    # Token-bucket rate limit
-    mult = _route_multiplier(path)
-    if _consume_token(ip, mult):
-        score += 35
-        reasons.append("rate_burst")
+    # What a signal is worth is policy. `award` is the only thing that moves the
+    # score, so a policy carrying no weight table leaves every branch below
+    # detecting exactly what it detected before and charging nothing for it.
+    #
+    # That reads like protection switched off and is not. It is the same
+    # standing-aside the ladder already does: the rungs this total would be
+    # compared against travel in the same block and are absent alongside the
+    # weights, so a scored request had nothing to be judged against either way.
+    # Every layer that is not this one still runs.
+    award = _signal_scorer(rules, tally)
+
+    # Token-bucket rate limit. The bucket's shape is policy, so a policy that
+    # carries no limiter leaves this signal unread rather than metering the
+    # caller against a rate nobody asked for.
+    limiter = _enforcement_block(rules, "limiter")
+    if isinstance(limiter, Mapping):
+        rate = limiter.get("rate_per_sec")
+        burst = limiter.get("burst")
+        if isinstance(rate, (int, float)) and isinstance(burst, (int, float)):
+            routes = limiter.get("route_multipliers")
+            mult = _route_multiplier(path, routes if isinstance(routes, list) else [])
+            if _consume_token(ip, mult, float(rate), float(burst)):
+                award("rate_burst")
 
     # UA quality signals
     if not ua:
-        score += 50
-        reasons.append("ua_empty")
+        award("ua_empty")
     elif len(ua) < 10:
-        score += 25
-        reasons.append("ua_too_short")
+        award("ua_too_short")
 
     # Missing Accept-Language
     if not headers.get("accept-language"):
-        score += 20
-        reasons.append("no_accept_language")
+        award("no_accept_language")
 
     # Missing or generic Accept
     accept = headers.get("accept", "")
     if not accept or accept == "*/*":
-        score += 15
-        reasons.append("generic_accept")
+        award("generic_accept")
 
     # Connection: close
     if headers.get("connection", "").lower() == "close":
-        score += 10
-        reasons.append("conn_close")
+        award("conn_close")
 
     # POST with no Referer
     if method == "POST" and not headers.get("referer"):
-        score += 15
-        reasons.append("post_no_referer")
+        award("post_no_referer")
 
     # Scanner keyword match in UA (soft signal via scoring, not hard block)
     if rules and isinstance(rules, dict):
@@ -127,11 +227,10 @@ def _score_request(headers: Dict[str, str], ua: str, method: str, path: str, ip:
             ua_lower = ua.lower()
             for kw in scanner_keywords:
                 if isinstance(kw, str) and kw and kw.lower() in ua_lower:
-                    score += 40
-                    reasons.append("scanner_keyword")
+                    award("scanner_keyword")
                     break
 
-    return (max(0, min(100, score)), reasons)
+    return (max(0, min(100, int(tally["score"]))), tally["reasons"])
 
 
 def extract_tls_fingerprint(scope: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -448,7 +547,7 @@ class UltimateProtectorMiddleware:
 
         # L-0.5 SEO safety
         if rules.get("seo_safety_enabled"):
-            ok = await self.client.is_safe_seo_crawler(ua=ua, ip=ip)
+            ok = await self.client.is_safe_seo_crawler(ua=ua, ip=ip, rules=rules)
             if ok:
                 await self.client.log_allow("SEO Safety", None, ctx)
                 await self.app(scope, receive, send_wrapped)
@@ -467,7 +566,7 @@ class UltimateProtectorMiddleware:
             _ua_lower = ua.lower()
             _matched_bot = next((t for t in _crawler_tokens if t in _ua_lower), None)
             if _matched_bot:
-                _verified = await self.client.is_safe_seo_crawler(ua=ua, ip=ip)
+                _verified = await self.client.is_safe_seo_crawler(ua=ua, ip=ip, rules=rules)
                 if _verified:
                     # Real crawler — soft block (no ban, just 403)
                     await self.client.log_block(f"SEO Disabled \u2014 Verified Crawler: {_matched_bot}", "seo_disabled_crawler", ctx)
@@ -492,8 +591,8 @@ class UltimateProtectorMiddleware:
             except Exception:
                 pass  # fail-open: keep XX
 
-        # L2 geo firewall (soft-block: IP is NOT auto-banned)
-        # Real humans can retry with VPN or request whitelist.
+        # L2 geo firewall. Denied without escalating, so a real visitor who is
+        # travelling or on a VPN still has a way back in.
         block_geo = rules.get("block_geo")
         if isinstance(block_geo, list) and block_geo:
             is_whitelist = (rules.get("geo_mode") or "blacklist") == "whitelist"
@@ -504,13 +603,10 @@ class UltimateProtectorMiddleware:
                 return
 
         # L2.5 CIDR infrastructure blocking
-        blocked_cidrs = rules.get("blocked_cidrs")
-        if isinstance(blocked_cidrs, list) and blocked_cidrs:
-            for cidr_entry in blocked_cidrs:
-                if isinstance(cidr_entry, str) and cidr_entry and cidr_match(ip, cidr_entry):
-                    await self.client.log_block("Blocked CIDR", "blocked_cidr", ctx)
-                    await _respond_block(send_wrapped, rules, ip, "Blocked CIDR")
-                    return
+        if self.client.in_blocked_cidr(rules, ip):
+            await self.client.log_block("Blocked CIDR", "blocked_cidr", ctx)
+            await _respond_block(send_wrapped, rules, ip, "Blocked CIDR")
+            return
 
         # L2.7 Honeypot header detection
         honeypot_headers = rules.get("honeypot_headers")
@@ -545,7 +641,31 @@ class UltimateProtectorMiddleware:
         # L4 VPN shield (heuristics)
         if rules.get("block_vpn"):
             uri = _absolute_url(scope, headers, path)
-            do_rdns = (not is_static_request(uri)) and method != "HEAD" and is_sensitive_request(method, uri)
+            is_asset = is_static_request(uri)
+
+            # The published provider prefixes answer first and cost a probe
+            # against an index built once per ruleset, which takes the reverse
+            # DNS lookup below off the request path entirely rather than merely
+            # shortening it. The outcome is the one this agent already reached
+            # for a proxy name, so a customer's event log does not move: this
+            # runtime challenges where the compiled engine blocks, which
+            # predates the published sets and is documented as a divergence.
+            #
+            # Not read for a static asset, for the same reason the lookup is
+            # not: the page that referenced it already answered the question,
+            # and a page with forty images would otherwise be forty verdicts.
+            published = (not is_asset) and self.client.published_provider(rules, ip)
+
+            if published:
+                await self.client.log_challenge("Challenge", "challenge", ctx)
+                if await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url):
+                    return
+                # The licence's own `allow` fallback: no challenge was asked
+                # for, so this visitor carries on. Nothing below is re-asked,
+                # because the shield has already answered and a lookup here
+                # would be paid for an answer that cannot change the outcome.
+
+            do_rdns = (not published) and (not is_asset) and method != "HEAD" and is_sensitive_request(method, uri)
             hostname = None
             if do_rdns:
                 hostname = await self.client.rdns_lookup(ip)
@@ -628,30 +748,36 @@ class UltimateProtectorMiddleware:
                 elif waf_result["action"] == "log":
                     await self.client.log_allow(f"Custom WAF (log-only): {waf_result['type']}", "custom_waf_log", ctx)
 
-        if not is_curl_safe:
+        # The ladder the policy resolved for this licence. Sensitivity does not
+        # turn anything on or off: it moves these rungs, so a stricter setting
+        # makes the same evidence cost more. A policy with no ladder in it
+        # leaves this layer out, and every layer above it has already run.
+        thresholds = _score_thresholds(rules)
+
+        if not is_curl_safe and thresholds is not None:
             # --- Deep Scan: Additive Scoring Engine ---
             risk_score, score_reasons = _score_request(headers, ua, method, path, ip, rules)
             ctx["risk_score"] = risk_score
 
-            if risk_score >= _THRESHOLDS["BLOCK"]:
+            if risk_score >= thresholds["BLOCK"]:
                 await self.client.log_block(
                     f"High Risk Score ({risk_score}): {', '.join(score_reasons)}", "high_risk_score", ctx
                 )
                 await _respond_block(send_wrapped, rules, ip, "Risk Assessment")
                 return
-            if risk_score >= _THRESHOLDS["DECOY"]:
+            if risk_score >= thresholds["DECOY"]:
                 await self.client.log_block(
                     f"Decoy Score ({risk_score}): {', '.join(score_reasons)}", "decoy", ctx
                 )
                 await _respond_decoy(send_wrapped, rules)
                 return
-            if risk_score >= _THRESHOLDS["CHALLENGE"]:
+            if risk_score >= thresholds["CHALLENGE"]:
                 await self.client.log_challenge(
                     f"Challenge Score ({risk_score}): {', '.join(score_reasons)}", "challenge_score", ctx
                 )
                 if await _respond_challenge(send_wrapped, scope, headers, self.license_key, self.api_url):
                     return
-            if risk_score >= _THRESHOLDS["SLOW"]:
+            if risk_score >= thresholds["SLOW"]:
                 await self.client.log_challenge(
                     f"Slow Score ({risk_score}): {', '.join(score_reasons)}", "slow", ctx
                 )
@@ -880,7 +1006,7 @@ async def _respond_block(send: Callable[[Dict[str, Any]], Awaitable[None]], rule
 
 
 async def _respond_soft_block(send: Callable[[Dict[str, Any]], Awaitable[None]], rules: Mapping[str, Any], ip: str, reason: str):
-    """Same visual as _respond_block but the reason code ('geo_soft', 'seo_disabled_crawler') prevents auto-ban."""
+    """Same visual as _respond_block, for denials the server records without escalating."""
     cloak_html = rules.get("cloak_html")
     if isinstance(cloak_html, str) and cloak_html:
         await _send_html(send, 200, cloak_html)
