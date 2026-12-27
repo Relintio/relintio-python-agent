@@ -545,8 +545,57 @@ class UltimateProtectorMiddleware:
             await self.app(scope, receive, send_wrapped)
             return
 
-        # L-0.5 SEO safety
-        if rules.get("seo_safety_enabled"):
+        # L-0.5 Separated 6-class Bot & Scanner Policy (policy-layers-v2)
+        if rules.get("bot_policy_explicit") and isinstance(rules.get("bot_policy"), dict):
+            _sigs = rules.get("bot_signatures") if isinstance(rules.get("bot_signatures"), dict) else {}
+            _ua_lc = (ua or "").lower()
+
+            def _match_tok(key: str):
+                tokens = _sigs.get(key) or []
+                return next((t for t in tokens if t and str(t).lower() in _ua_lc), None)
+
+            _matched = None
+            _mal = _match_tok("malicious_scanner_tokens")
+            if _mal:
+                _matched = ("malicious_scanners", "malicious_scanner", _mal)
+            elif _ua_lc:
+                _search = _match_tok("google_search_tokens") or _match_tok("search_crawler_tokens")
+                if _search:
+                    _ok = await self.client.is_safe_seo_crawler(ua=ua, ip=ip, rules=rules)
+                    if _ok:
+                        _matched = ("search_crawlers", "search_crawler", _search)
+                    else:
+                        _matched = ("bad_bots", "bad_bot", f"Spoofed {_search}")
+                else:
+                    _ai = _match_tok("ai_bot_tokens")
+                    _seo = None if _ai else _match_tok("seo_scanner_tokens")
+                    _plat = None if (_ai or _seo) else _match_tok("platform_bot_tokens")
+                    _bad = None if (_ai or _seo or _plat) else _match_tok("bad_bot_tokens")
+                    if _ai:
+                        _matched = ("ai_bots", "ai_bot", _ai)
+                    elif _seo:
+                        _matched = ("seo_scanners", "seo_scanner", _seo)
+                    elif _plat:
+                        _matched = ("platform_bots", "platform_bot", _plat)
+                    elif _bad:
+                        _matched = ("bad_bots", "bad_bot", _bad)
+
+            if _matched:
+                _cat, _prefix, _label = _matched
+                _act = str(rules["bot_policy"].get(_cat, "allow")).lower()
+                _code = f"{_prefix}_{_act}"
+                if _act in ("allow", "log"):
+                    await self.client.log_allow(f"{_cat} ({_label})", _code, ctx)
+                    await self.app(scope, receive, send_wrapped)
+                    return
+                if _act == "challenge":
+                    await self.client.log_block(f"{_cat} Challenged ({_label})", _code, ctx)
+                    await _respond_soft_block(send_wrapped, rules, ip, f"{_cat} Challenged")
+                    return
+                await self.client.log_block(f"{_cat} Blocked ({_label})", _code, ctx)
+                await _respond_block(send_wrapped, rules, ip, f"{_cat} Blocked")
+                return
+        elif rules.get("seo_safety_enabled"):
             ok = await self.client.is_safe_seo_crawler(ua=ua, ip=ip, rules=rules)
             if ok:
                 await self.client.log_allow("SEO Safety", None, ctx)
